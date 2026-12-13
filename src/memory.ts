@@ -15,11 +15,15 @@ const fields = {
   confidence: z.number().min(0).max(1).optional(),
   negated: z.boolean().optional(),
 }
-const quoted = z.strictObject({ ...fields, args: z.array(name).max(16) })
 const reference = z.strictObject({ ref: z.int().positive() })
+const quoted = z.strictObject({ ...fields, args: z.array(z.union([name, reference])).max(16) })
 export const remember = z.strictObject({
   ...fields,
   args: z.array(z.union([name, quoted, reference])).max(16),
+})
+export const verify = z.strictObject({
+  premises: z.array(z.int().positive()).max(128),
+  goal: z.union([reference, remember]),
 })
 export const recall = z.strictObject({
   query: z.string().trim().min(1).max(400),
@@ -98,30 +102,36 @@ export class Memory {
 
   close() { this.db.close() }
 
-  private argument(arg: Input['args'][number]): Argument {
-    if (typeof arg === 'string') return entity(arg)
+  private resolve(arg: Input | z.infer<typeof reference>, register: boolean): Proposition {
     if ('ref' in arg) {
       const row = this.db.prepare('SELECT * FROM claims WHERE id = ?').get(arg.ref)
       if (!row) throw new Error(`记忆 #${arg.ref} 不存在`)
       return proposition(row as Row)
     }
-    const atom = this.atom(arg)
+    const atom = this.atom(arg, register)
     return arg.negated ? not(atom) : atom
   }
 
-  private atom(input: Input): Atom {
-    const args = input.args.map(value => this.argument(value))
+  private atom(input: Input, register: boolean): Atom {
+    const args = input.args.map(value => typeof value === 'string' ? entity(value) : this.resolve(value, register))
     const signature = args.map(arg => arg.kind === 'Entity' ? 'Entity' : 'Proposition')
-    this.db.prepare('INSERT OR IGNORE INTO relations VALUES (?, ?)').run(input.relation, JSON.stringify(signature))
-    const saved = this.db.prepare('SELECT signature FROM relations WHERE id = ?').get(input.relation)!
-    const definition = defineRelation(input.relation, JSON.parse(String(saved.signature)) as Parameter[])
+    if (register) this.db.prepare('INSERT OR IGNORE INTO relations VALUES (?, ?)').run(input.relation, JSON.stringify(signature))
+    const saved = this.db.prepare('SELECT signature FROM relations WHERE id = ?').get(input.relation)
+    const definition = defineRelation(input.relation, saved ? JSON.parse(String(saved.signature)) as Parameter[] : signature)
     return definition.apply(args, input.confidence) as Atom
+  }
+
+  check({ premises, goal }: z.infer<typeof verify>) {
+    const statements = premises.map(ref => this.resolve({ ref }, false))
+    const result = check(statements, this.resolve(goal, false))
+    const ids = (indices: readonly number[] | null) => indices?.map(i => premises[i]) ?? null
+    return { status: result.status, positive: ids(result.positive), negative: ids(result.negative) }
   }
 
   remember(input: Input) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const atom = this.atom(input)
+      const atom = this.atom(input, true)
       const { confidence, ...body } = atom
       const key = JSON.stringify(body)
       if (Buffer.byteLength(render(atom)) > 1200) throw new Error('命题展开后超过 1200 字节')

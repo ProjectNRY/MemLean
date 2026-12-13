@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { Memory, query, recall, remember } from './memory.js'
+import { Memory, query, recall, remember, verify } from './memory.js'
 import { cognize } from './cognize.js'
 
 const memory = new Memory()
@@ -36,6 +36,12 @@ server.registerTool('Query', {
   inputSchema: query,
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, input => call(() => memory.query(input)))
+
+server.registerTool('Check', {
+  description: '用 Lean 检查指定前提能否推出目标。premises 只传接受的记忆编号，goal 传 {ref:编号} 或 Remember 格式的命题。positive 和 negative 返回正反依据的原始编号。unknown 表示当前前提无法推出。',
+  inputSchema: verify,
+  annotations: { readOnlyHint: true, openWorldHint: false },
+}, input => call(() => memory.check(input)))
 
 server.registerTool('Cognize', {
   description: '用户要求整理时，先只传 reviewer（固定审查者名称）取 tasks 和 records。再原样带回 key，提交 decisions 数组，每项含 key、action、reason。link 只建议两组一起检索，skip 不加关联，defer 证据不足。单组冲突只允许 skip 或 defer。返回下一批。不会合并实体或修改原命题。',

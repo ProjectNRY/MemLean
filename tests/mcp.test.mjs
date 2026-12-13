@@ -40,7 +40,7 @@ test('stdio Remember and Recall across sessions with real model services', async
   })
   client = await connect(db)
   const tools = await client.listTools()
-  assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['Cognize', 'Query', 'Recall', 'Remember'])
+  assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['Check', 'Cognize', 'Query', 'Recall', 'Remember'])
   async function call(name, args) {
     const result = await client.callTool({ name, arguments: args })
     if (result.isError) throw new Error(result.content[0].text)
