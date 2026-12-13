@@ -21,5 +21,6 @@ execFileSync('tar', [
   'README.md', 'package.json', 'package-lock.json', '.env.example', 'mcp.example.json',
   'skills/memlean/SKILL.md', 'lean-toolchain', 'native/memlean.h',
   'dist/LEAN-LICENSE', 'dist/LEAN-LICENSES', 'dist/memlean.' + ext, ...modules,
+  ...(process.platform === 'linux' ? ['dist/libleanshared.so'] : []),
 ], { stdio: 'inherit' })
 console.log('release/' + name)

@@ -31,8 +31,17 @@ jobs:
           auto-config: 'false'
           use-github-cache: 'false'
           use-mathlib-cache: 'false'
+      - name: Make Elan available to Windows processes
+        if: runner.os == 'Windows'
+        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:USERPROFILE\.elan\bin"
       - run: npm ci
       - run: npm run build
+      - name: List Linux runtime dependencies
+        if: runner.os == 'Linux'
+        run: ldd -r dist/memlean.so
+      - name: List macOS runtime dependencies
+        if: runner.os == 'macOS'
+        run: otool -L dist/memlean.dylib
       - run: npm run package
       - uses: actions/upload-artifact@v7
         with:

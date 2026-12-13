@@ -17,11 +17,13 @@ function run(args, capture = false) {
   return build.stdout?.trim()
 }
 
-// Lean 4.36 leanc selects Lean's shared runtime on the literal "-shared".
-// Use Clang's other spelling so leanc links its static runtime into our library.
+// Lean 4.36 selects its shared runtime on the literal "-shared". Linux's static
+// leanrt uses local-exec TLS, so ship libleanshared.so beside memlean.so.
+// Windows and macOS can link the runtime directly with Clang's other spellings.
 const target = {
   win32: { ext: 'dll', flags: ['--shared', '-s'] },
-  linux: { ext: 'so', flags: ['--shared', '-fPIC', '-Wl,-z,defs,--exclude-libs,ALL', '-s'] },
+  linux: { ext: 'so', flags: ['-shared', '-fPIC', '-Wl,-z,defs,--exclude-libs,ALL,-rpath,$ORIGIN',
+    '-lleanshared', '-s'] },
   darwin: { ext: 'dylib', flags: ['-dynamiclib', '-Wl,-install_name,@rpath/memlean.dylib',
     '-Wl,-exported_symbol,_memlean_check'] },
 }[process.platform]
@@ -32,9 +34,12 @@ run(['build', 'MemLean:static'])
 const prefix = process.platform === 'win32' ? '' : 'lib'
 const archive = resolve('.lake/build/lib', prefix + 'memlean_MemLean.a')
 mkdirSync('dist', { recursive: true })
-run(['env', 'leanc', ...target.flags, '-O2', '-DNDEBUG', 'native/memlean.c', archive,
-  '-o', 'dist/memlean.' + target.ext])
+run(['env', 'leanc', '-O2', '-DNDEBUG', 'native/memlean.c', archive,
+  ...target.flags, '-o', 'dist/memlean.' + target.ext])
 const root = run(['env', 'lean', '--print-prefix'], true)
+if (process.platform === 'linux') {
+  copyFileSync(resolve(root, 'lib/lean/libleanshared.so'), 'dist/libleanshared.so')
+}
 for (const name of ['LICENSE', 'LICENSES']) {
   copyFileSync(resolve(root, name), 'dist/LEAN-' + name)
 }
