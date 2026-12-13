@@ -71,7 +71,7 @@ type NativeCheck = (input: string, output: Buffer, capacity: number) => number
 let nativeCheck: NativeCheck | undefined
 
 function loadCheck(): NativeCheck {
-  if (!isMainThread) throw new Error('MemLean 0.0.1 requires the Node.js main thread')
+  if (!isMainThread) throw new Error('MemLean requires the Node.js main thread')
   const ext = process.platform === 'win32' ? 'dll' : process.platform === 'darwin' ? 'dylib' : 'so'
   const path = fileURLToPath(new URL('./memlean.' + ext, import.meta.url))
   const library = koffi.load(path)

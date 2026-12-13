@@ -1,6 +1,7 @@
 node_modules/
 /.temp/
 dist/
+/release/
 .lake/
 .toolchain/
 data/

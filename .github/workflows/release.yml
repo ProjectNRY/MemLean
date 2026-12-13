@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: memlean-*.tar.gz
+          merge-multiple: true
+          path: release
+      - name: Publish native libraries and MCP packages
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(memlean-"${GITHUB_REF_NAME#v}"-{windows-x64,linux-x64,linux-arm64,macos-x64,macos-arm64}.tar.gz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "MemLean $GITHUB_REF_NAME" \
+            --notes "Each archive includes the native library, C header, MCP server and Skill. Extract it and follow README.md." \
+            "${files[@]}" SHA256SUMS

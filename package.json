@@ -13,6 +13,7 @@
     "build": "npm run build:ts && npm run build:lean",
     "build:ts": "tsc -p tsconfig.json",
     "build:lean": "node scripts/build-lean.mjs",
+    "package": "node scripts/package.mjs",
     "mcp": "node --env-file=.env dist/mcp.js",
     "test:mcp": "node --env-file=.env --test tests/mcp.test.mjs"
   },
