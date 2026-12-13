@@ -1,16 +1,10 @@
+#define MEMLEAN_BUILD
+#include "memlean.h"
 #include <lean/lean.h>
-
-#ifdef _WIN32
-#define MEMLEAN_API __declspec(dllexport)
-#else
-#define MEMLEAN_API __attribute__((visibility("default")))
-#endif
 
 extern lean_obj_res initialize_memlean_MemLean_Bridge(uint8_t builtin);
 extern lean_obj_res memlean_check_json(lean_obj_arg input);
 
-// Synchronous, single-threaded ABI. All storage crossing the boundary belongs
-// to the caller. Return bytes required (including NUL) or zero on init failure.
 MEMLEAN_API size_t memlean_check(const char *input, uint8_t *output, size_t capacity) {
     static int initialized = 0;
     if (!initialized) {
