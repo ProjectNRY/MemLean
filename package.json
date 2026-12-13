@@ -1,0 +1,22 @@
+{
+  "name": "@nyirusu/memlean",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
+  },
+  "scripts": {
+    "build": "npm run build:ts && npm run build:lean",
+    "build:ts": "tsc -p tsconfig.json",
+    "build:lean": "node scripts/build-lean.mjs"
+  },
+  "dependencies": {
+    "koffi": "3.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "~5.9.3"
+  }
+}

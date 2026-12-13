@@ -1,0 +1,10 @@
+node_modules/
+/.temp/
+dist/
+.lake/
+.toolchain/
+data/
+.env
+.env.local
+*.sqlite
+*.sqlite-*

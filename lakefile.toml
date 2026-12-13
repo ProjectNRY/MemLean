@@ -1,0 +1,8 @@
+name = "memlean"
+version = "0.0.1"
+defaultTargets = ["MemLean"]
+
+[[lean_lib]]
+name = "MemLean"
+srcDir = "lean"
+globs = ["MemLean", "MemLean.Bridge"]
