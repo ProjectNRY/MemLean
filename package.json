@@ -5,15 +5,20 @@
   "type": "module",
   "engines": { "node": ">=24" },
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./base": { "types": "./dist/base.d.ts", "import": "./dist/base.js" }
   },
   "scripts": {
     "build": "npm run build:ts && npm run build:lean",
     "build:ts": "tsc -p tsconfig.json",
-    "build:lean": "node scripts/build-lean.mjs"
+    "build:lean": "node scripts/build-lean.mjs",
+    "mcp": "node --env-file=.env dist/mcp.js",
+    "test:mcp": "node --env-file=.env --test tests/mcp.test.mjs"
   },
   "dependencies": {
-    "koffi": "3.5.0"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "koffi": "3.5.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -50,3 +50,86 @@ check([p, not(p)], p)            // conflict，正方 [0]，反方 [1]
 [TypeScript 入口](src/index.ts) 通过 [Koffi](https://koffi.dev/load) 同步调用 [C 接口](native/memlean.c)。C 负责初始化和释放 Lean 对象，[Lean 桥接模块](lean/MemLean/Bridge.lean) 解析 UTF-8 JSON 并调用内核。更换 Lean 工具链或目标平台后需要重新构建动态库。
 
 0.0.1 的 TypeScript 接口仅支持 Node.js 主线程。单个命题最多嵌套 64 层，单次请求展开后最多包含 8192 个 JSON 对象和数组。重复引用按展开次数计算。超过限制会抛出异常。
+
+## 用小模型试写和召回
+
+构建后，将 [MCP 配置](mcp.example.json) 中的 `memlean` 合并到客户端的 `mcpServers`，再把 [skills/memlean](skills/memlean/SKILL.md) 整个文件夹交给 Agent 的 Skill 加载器。配置使用当前 Windows 工作区的绝对路径。换机器时调整两个路径，在包目录按 [.env.example](.env.example) 配置本地 `.env`。客户端通过 stdio 启动 Node，远端只运行两个模型。
+
+可在同一个库的两个会话中依次试用：
+
+1. “记住，苹果公司开发了 iPhone。苹果公司发布了 iPad。”
+2. “查一下之前的记忆，苹果公司开发了什么？发布了什么？”
+
+`npm run test:mcp` 用临时 SQLite 库启动两次 MCP，实际调用 Lean 和两个模型。常规使用默认保存到 `data/memory.sqlite`，可通过 `MEMLEAN_DB` 指定独立库。
+
+### MCP 能力边界
+
+| 工具 | 谁做判断 | 作用 |
+|---|---|---|
+| Remember | 调用者提取命题 | 追加结构化命题，检查签名、重复与冲突 |
+| Query | 无模型 | 按编号、实体、关系精确查阅 |
+| Recall | Embedding 排序，Decision 建议 | 返回候选、可选的两条命题路径和推荐编号 |
+| Cognize | 外部 Agent 或人 | 审查歧义与冲突，保存供检索参考的判断 |
+
+这四个接口属于上层记忆服务。Lean 只检查给定前提能否推出目标。检索路径、模型分数和审查意见都不会自动进入 Lean 的前提。MCP 服务不会回调宿主的对话模型。
+
+### Remember
+
+传入 `{"relation":"喜欢","args":["小林","苹果"],"confidence":0.8}`。显式否定可加 `"negated":true`。参数支持实体名、内嵌一层的命题、对已有记忆的引用 `{"ref":7}`。内嵌命题只出现在外层的参数中。单次应用支持 0 到 16 个参数，展开的模型输入限 1200 字节。
+
+首次写入时按参数顺序登记签名，之后同名关系沿用该签名。可直接使用 TypeScript 试验：
+
+```ts
+import { entity } from '@nyirusu/memlean'
+import { defineRelation } from '@nyirusu/memlean/base'
+
+const likes = defineRelation('喜欢', ['Entity', 'Entity'])
+const p = likes.apply([entity('小林'), entity('苹果')], 0.8)
+```
+
+完全重复的写入返回原编号和 `duplicate`。只有最外层置信度不同则保留两条，提示 `different_confidence`。Lean 检查同一原子命题的正反记录，二者并存时提示 `conflict`。正反记录的置信度也不同则提示 `opposite_with_different_confidence`。写入全程在本地完成。
+
+### Query
+
+例如 `{"entity":"小林","relation":"喜欢","limit":5}`、`{"id":7}`。只匹配外层关系和直接实体参数，多个条件取交集。每个原始编号单独返回，保留否定、置信度、嵌套命题。空参数按编号正序列出，默认 12 条，最多 32 条。下一页保留条件，将 `nextAfterId` 作为 `afterId` 传入。返回 null 表示没有下一页。
+
+### Recall
+
+传入 `{"query":"小林喜欢什么？","limit":5}`。Qwen3-Embedding-8B 接收问题和待索引的命题，向量缓存到本地。按余弦相似度返回最多 8 组候选，默认 5 组。相同关系和有序参数的记录在 `variants` 中逐条保留编号、否定标记和置信度。内层命题的置信度参与分组。
+
+Chinese Decision 2B 从候选和“没有匹配”中单选。只有某组占候选字母总概率的一半以上，`recommendedIds` 才列出该组的全部记录编号。这个建议只表示相关性。核对答案时保留转述层级和正反记录。决策服务不可用时返回向量候选和 `decision_unavailable`。
+
+默认 `hops: 2`。每组只看此前按首次写入排序的 32 组。从共享外层实体的组里按余弦相似度选最多 2 组，指定 reviewer 时还可补充最多 2 组人工或 Agent 关联。两条记录保留否定和引用后拼成路径，独立计算并缓存向量。每次查询扫描全库单条及有限配对，大库仍有扫描成本，窗口外可能漏掉关联。
+
+保留单条前三名。得分最高的路径超过第四名时，优先放入该路径的两组，去重并按原排名补齐。若没有第四名，可直接提示最佳路径。两组无法同时放入时保留原排名。`path.ids` 给出两组的首条编号，`shared` 给出共享实体。路径向量不可用时退回单条并提示 `path_vectors_unavailable`。用 `hops: 1` 或 limit 不超过 3 时只查单条。候选和路径可能与问题无关。
+
+### Cognize
+
+先传 `{"reviewer":"DeepSeek"}`。工具在本地提名，调用者自行决定。每组比较此前 32 组，最多提名 2 对，线索为名称包含、不同关系共用参数、关系名与实体名重合。正反记录和不同置信度额外按组报告。名称启发式会漏掉跨语言同义词。每批默认 5 项，最多 8 项。tasks 指向 records 中的组，remaining 为本批以外的待审数。
+
+提交时沿用 reviewer 和实际返回的 key。例如
+
+```json
+{"reviewer":"DeepSeek","decisions":[{"key":"<从 tasks 复制>","action":"link","reason":"型号和所有者一致，适合对照来源。"}]}
+```
+
+link 建议两组一起检索，skip 不添加关联，defer 表示证据不足。单组差异只允许 skip 或 defer，不覆盖或加权。每批原子提交，返回下一批。相同判断可重试，原证据下不能改写已交的判断。只有参与比较的组新增置信度或否定版本时，旧 key 失效并重新提名。其他新增命题可能生成独立任务，不会主动唤醒旧判断。
+
+审查结果按 reviewer 名称隔离，这个字段不提供鉴权。仅在 Recall 显式传入同名 reviewer 时启用其 link。可在同一份库依次比较以下请求。
+
+```json
+{"query":"小林的朋友用什么手机？","hops":1}
+{"query":"小林的朋友用什么手机？"}
+{"query":"小林的朋友用什么手机？","reviewer":"DeepSeek"}
+```
+
+### 当前模型服务
+
+两份 Q8_0 权重由 `/D/ExtraStorage/AI/bin/Mirror.sh` 加速，`Conf.sh` 在 `.conf/MemLean/models/gguf` 下生成链接。两项 systemd 服务按需启动。远端重启后可在该机执行：
+
+```sh
+sudo systemctl start memlean-embedding memlean-decision
+sudo systemctl status memlean-embedding memlean-decision
+```
+
+Qwen 使用 `33101/v1/embeddings`，Chinese Decision 使用 `33102/completion`，共用远端 `/etc/memlean/model.key` 对应的 `MEMLEAN_MODEL_KEY`。决策读取候选字母在首个生成位置的概率，模板和温度见 [Chinese Decision 模型卡](https://www.modelscope.cn/models/quincyqiang/chinese-decision-2b-gguf) 和 [提示构造代码](https://github.com/yanqiangmiffy/chinese-decision/blob/main/decision/processing.py)。
