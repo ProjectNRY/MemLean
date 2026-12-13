@@ -28,7 +28,7 @@ const target = {
     '-Wl,-exported_symbol,_memlean_check'] },
 }[process.platform]
 if (!target) throw new Error('Unsupported platform: ' + process.platform)
-if (process.platform === 'darwin') process.env.MACOSX_DEPLOYMENT_TARGET ??= '14.0'
+if (process.platform === 'darwin') process.env.MACOSX_DEPLOYMENT_TARGET ??= '15.0'
 
 run(['build', 'MemLean:static'])
 const prefix = process.platform === 'win32' ? '' : 'lib'
