@@ -82,9 +82,9 @@ test('stdio Remember and Recall across sessions with real model services', async
   assert.deepEqual((await call('Query', { id: belief.id })).records[0].args[1], quoted)
   const conflict = (await call('Cognize', { reviewer: 'A' })).tasks[0]
   assert.equal(conflict.kind, 'opposite')
-  await assert.rejects(call('Cognize', { reviewer: 'A', decisions: [
-    { key: conflict.key, action: 'link', reason: '无效关联' },
-  ] }), /同一组/)
+  assert.deepEqual(await call('Check', {
+    premises: [second.id, opposite.id], goal: { ref: second.id },
+  }), { status: 'conflict', positive: [second.id], negative: [opposite.id] })
   await client.close()
   client = await connect(db)
 
@@ -110,7 +110,7 @@ test('stdio Remember and Recall across sessions with real model services', async
   }
 })
 
-test('Cognize decisions affect retrieval only for the selected reviewer and evidence version', async t => {
+test('association paths require Lean evidence and survive independently of review progress', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'memlean-review-'))
   const db = join(dir, 'test.sqlite')
   let client = await connect(db)
@@ -126,34 +126,28 @@ test('Cognize decisions affect retrieval only for the selected reviewer and evid
   const owns = { relation: '拥有', args: ['小李', '笔记本电脑'] }
   await call('Remember', owns)
   await call('Remember', { relation: '赠送', args: ['朋友', '小李的笔记本电脑'] })
-  const before = await call('Query', {})
-  const review = (decisions = [], reviewer = 'A') => call('Cognize', { reviewer, decisions })
+  const review = (completed = []) => call('Cognize', { reviewer: 'A', completed })
   const { tasks } = await review()
-  assert.equal(tasks.length, 1)
-  assert.equal(tasks[0].kind, 'entity')
-  const d = { key: tasks[0].key, action: 'link', reason: '可能是同一台，供对照' }
-  await assert.rejects(review([d, { ...d, key: '0'.repeat(32) }]), /依据/)
-  assert.deepEqual((await review()).tasks, tasks)
-  assert.equal((await review([d])).stored, 1)
-  assert.equal((await review([d])).stored, 0)
-  assert.deepEqual((await review()).tasks, [])
-  assert.deepEqual((await review([], 'B')).tasks, tasks)
-  assert.deepEqual((await review([{ ...d, action: 'defer' }], 'B')).tasks, [])
-  assert.deepEqual(await call('Query', {}), before)
+  const key = tasks[0].key
+  await assert.rejects(review([key, '0'.repeat(32)]), /依据/)
+  assert.equal((await review([key])).stored, 1)
+  assert.equal((await review([key])).stored, 0)
+  const recall = reviewer => call('Recall', { query: '小李的笔记本电脑是谁送的？', reviewer })
+  assert.equal((await recall('A')).path, undefined)
+
+  const relation = { relation: '关联', args: [{ ref: 1 }, { ref: 2 }] }
+  const opinion = { relation: '认为', args: ['A', relation] }
+  const { id } = await call('Remember', opinion)
   await client.close()
   client = await connect(db)
-  const recall = (reviewer, hops = 2) => call('Recall', { query: '小李的笔记本电脑是谁送的？', reviewer, hops })
-  assert.equal((await recall('A', 1)).path, undefined)
+  assert.equal((await call('Check', { premises: [id], goal: relation })).status, 'unknown')
   assert.equal((await recall('B')).path, undefined)
-  assert.deepEqual((await recall('A')).path, { ids: [1, 2], shared: [], reviewer: 'A', decision: d })
-  await call('Remember', { ...owns, confidence: 0.7 })
-  await assert.rejects(review([d]), /依据/)
-  assert.deepEqual((await review()).tasks.map(x => x.kind), ['different_confidence', 'entity'])
+  assert.deepEqual((await recall('A')).path.proof, { ids: [1, 2], reviewer: 'A', evidence: [id] })
+  const denial = await call('Remember', { ...opinion, negated: true })
+  assert.deepEqual(await call('Check', { premises: [id, denial.id], goal: opinion }),
+    { status: 'conflict', positive: [id], negative: [denial.id] })
   assert.equal((await recall('A')).path, undefined)
-  await call('Remember', { relation: '朋友', args: ['小李', '小王'] })
-  await call('Remember', { relation: '使用', args: ['小王', '小米手机'] })
-  const result = await call('Recall', { query: '小李的朋友用什么手机？' })
-  assert.deepEqual(result.path?.ids, [4, 5])
-  assert.deepEqual(result.path?.shared, ['小王'])
-  await assert.rejects(call('Recall', { query: '任意', hops: 3 }))
+  await call('Remember', { ...owns, confidence: 0.7 })
+  await assert.rejects(review([key]), /依据/)
+  assert.deepEqual((await review()).tasks.map(x => x.kind), ['different_confidence', 'entity'])
 })

@@ -6,7 +6,7 @@ import { cognize } from './cognize.js'
 
 const memory = new Memory()
 const server = new McpServer({ name: 'memlean', version: '0.0.1' }, {
-  instructions: 'Remember 写入，Recall 语义召回，Query 精确查询。用户要求整理时才调用 Cognize。候选、路径和审查意见仅供检索，核对主体、关系和否定后再回答。',
+  instructions: 'Remember 写命题，Recall 找候选，Query 精确查，Check 用 Lean 校验。用户要求整理时才调用 Cognize。候选和路径不代表逻辑推导。',
 })
 
 async function call(run: () => Record<string, unknown> | Promise<Record<string, unknown>>): Promise<CallToolResult> {
@@ -20,7 +20,7 @@ async function call(run: () => Record<string, unknown> | Promise<Record<string, 
 }
 
 server.registerTool('Remember', {
-  description: '记一条命题。例 {"relation":"喜欢","args":["小林","苹果"]}。参数可用实体名、内嵌命题或已有的 {"ref":1}。明确否定用 negated，未提供概率时省略 confidence。',
+  description: '记一条命题。参数可用实体名、内嵌命题或 {"ref":1}。明确否定用 negated，未提供概率时省略 confidence。表达审查者的关联意见用 {"relation":"认为","args":["AgentA",{"relation":"关联","args":[{"ref":5},{"ref":6}]}]}。',
   inputSchema: remember,
   annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, input => call(() => memory.remember(input)))
@@ -44,7 +44,7 @@ server.registerTool('Check', {
 }, input => call(() => memory.check(input)))
 
 server.registerTool('Cognize', {
-  description: '用户要求整理时，先只传 reviewer（固定审查者名称）取 tasks 和 records。再原样带回 key，提交 decisions 数组，每项含 key、action、reason。link 只建议两组一起检索，skip 不加关联，defer 证据不足。单组冲突只允许 skip 或 defer。返回下一批。不会合并实体或修改原命题。',
+  description: '只管理审查进度。先传 reviewer 取 tasks 和 records。新判断用 Remember 写成命题，证据不足时不必写入。处理后将已处理的 key 字符串数组作为 completed 传回，返回下一批。',
   inputSchema: cognize,
   annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, input => call(() => memory.cognize(input)))

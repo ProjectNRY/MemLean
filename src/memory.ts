@@ -6,7 +6,9 @@ import { z } from 'zod'
 import { defineRelation, type Parameter } from './base.js'
 import { check, entity, not, type Argument, type Proposition } from './index.js'
 import { choose } from './models.js'
-import { type cognize, prepareReviews, review, reviewer } from './cognize.js'
+import { type cognize, review, reviewer } from './cognize.js'
+import { isAssociation } from './associations.js'
+import { migrateReviews } from './migrate.js'
 import { retrieve } from './retrieval.js'
 
 const name = z.string().min(1).max(128).regex(/^[^\p{Cc}]+$/u)
@@ -96,8 +98,16 @@ export class Memory {
       );
       CREATE INDEX IF NOT EXISTS by_body ON claims(body);
       CREATE TABLE IF NOT EXISTS qwen3_8b_vectors (body TEXT PRIMARY KEY, vector BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS review_progress (
+        reviewer TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(reviewer, key)
+      );
     `)
-    prepareReviews(this.db)
+    try {
+      migrateReviews(this.db, input => this.insert(remember.parse(input)))
+    } catch (err) {
+      this.db.close()
+      throw err
+    }
   }
 
   close() { this.db.close() }
@@ -125,35 +135,43 @@ export class Memory {
     const statements = premises.map(ref => this.resolve({ ref }, false))
     const result = check(statements, this.resolve(goal, false))
     const ids = (indices: readonly number[] | null) => indices?.map(i => premises[i]) ?? null
-    return { status: result.status, positive: ids(result.positive), negative: ids(result.negative) }
+    return {
+      status: result.status, positive: ids(result.positive), negative: ids(result.negative),
+      ...(result.association && { association: ids(result.association) }),
+    }
   }
 
   remember(input: Input) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const atom = this.atom(input, true)
-      const { confidence, ...body } = atom
-      const key = JSON.stringify(body)
-      if (Buffer.byteLength(render(atom)) > 1200) throw new Error('命题展开后超过 1200 字节')
-      const sign = Number(input.negated ?? false)
-      const encoded = JSON.stringify(atom)
-      const stored = this.db.prepare('INSERT OR IGNORE INTO claims(atom, negated, body) VALUES (?, ?, ?)')
-        .run(encoded, sign, key)
-      const rows = this.db.prepare('SELECT id, atom, negated FROM claims WHERE body = ?').all(key) as Row[]
-      const current = rows.find(row => row.atom === encoded && row.negated === sign)!
-      const matching = rows.filter(row => row.atom === encoded)
-      const status = check(matching.map(proposition), atom).status
-      const warnings: string[] = []
-      if (!stored.changes) warnings.push('duplicate')
-      if (rows.some(row => row.negated === sign && row.id !== current.id)) warnings.push('different_confidence')
-      if (status === 'conflict') warnings.push('conflict')
-      else if (rows.some(row => row.negated !== sign)) warnings.push('opposite_with_different_confidence')
+      const result = this.insert(input)
       this.db.exec('COMMIT')
-      return { id: current.id, stored: Boolean(stored.changes), warnings }
+      return result
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  private insert(input: Input) {
+    const atom = this.atom(input, true)
+    const { confidence, ...body } = atom
+    const key = JSON.stringify(body)
+    if (Buffer.byteLength(render(atom)) > 1200) throw new Error('命题展开后超过 1200 字节')
+    const sign = Number(input.negated ?? false)
+    const encoded = JSON.stringify(atom)
+    const stored = this.db.prepare('INSERT OR IGNORE INTO claims(atom, negated, body) VALUES (?, ?, ?)')
+      .run(encoded, sign, key)
+    const rows = this.db.prepare('SELECT id, atom, negated FROM claims WHERE body = ?').all(key) as Row[]
+    const current = rows.find(row => row.atom === encoded && row.negated === sign)!
+    const matching = rows.filter(row => row.atom === encoded)
+    const status = check(matching.map(proposition), atom).status
+    const warnings: string[] = []
+    if (!stored.changes) warnings.push('duplicate')
+    if (rows.some(row => row.negated === sign && row.id !== current.id)) warnings.push('different_confidence')
+    if (status === 'conflict') warnings.push('conflict')
+    else if (rows.some(row => row.negated !== sign)) warnings.push('opposite_with_different_confidence')
+    return { id: current.id, stored: Boolean(stored.changes), warnings }
   }
 
   query({ id, entity, relation, afterId = 0, limit = 12 }: z.infer<typeof query>) {
@@ -206,9 +224,9 @@ export class Memory {
   }
 
   cognize(input: z.infer<typeof cognize>) {
-    this.db.exec(input.decisions?.length ? 'BEGIN IMMEDIATE' : 'BEGIN')
+    this.db.exec(input.completed?.length ? 'BEGIN IMMEDIATE' : 'BEGIN')
     try {
-      const result = review(this.db, this.groups(), input)
+      const result = review(this.db, this.groups().filter(g => !isAssociation(g)), input)
       this.db.exec('COMMIT')
       return result
     } catch (error) {
@@ -222,6 +240,7 @@ export class Memory {
     if (!groups.length) return { recommendedIds: [], candidates: [] }
     const { top, path, warnings } = await retrieve(this.db, groups, query, limit, hops, reviewer)
     const result = { candidates: top.map(g => g.candidate), ...(path && { path }), ...(warnings && { warnings }) }
+    if (!top.length) return { ...result, recommendedIds: [] }
     try {
       const selected = await choose(query, top.map(g => g.signed))
       const recommendedIds = selected === null ? [] : top[selected].variants.map(v => v.id)

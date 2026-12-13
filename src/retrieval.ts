@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { links, windowSize } from './cognize.js'
+import { windowSize } from './cognize.js'
+import { associations, isAssociation } from './associations.js'
 import { embed } from './models.js'
 import type { Group } from './memory.js'
 
@@ -39,29 +40,41 @@ async function vectors(db: DatabaseSync, docs: { key: string; text: string }[]) 
   return result
 }
 
-function pairs(groups: Group[], singles: Map<string, Float32Array>, reviewed: ReturnType<typeof links>) {
+function pairs(groups: Group[], singles: Map<string, Float32Array>, reviewed: ReturnType<typeof associations>) {
   const paths = []
+  const byId = new Map(groups.map(g => [g.id, g]))
+  const explicit = new Map<number, Group[]>()
+  for (const key of reviewed.keys()) {
+    const [a, b] = key.split(',').map(Number)
+    if (byId.has(a) && byId.has(b)) {
+      const prior = explicit.get(b) ?? []
+      prior.push(byId.get(a)!)
+      explicit.set(b, prior)
+    }
+  }
   for (const [i, b] of groups.entries()) {
     const near = []
-    for (let j = Math.max(0, i - windowSize); j < i; j++) {
-      const a = groups[j]
+    const previous = groups.slice(Math.max(0, i - windowSize), i)
+    for (const a of new Set([...previous, ...explicit.get(b.id) ?? []])) {
       const shared = a.entities.filter(e => b.entities.includes(e))
-      const decision = reviewed.get([a.id, b.id].join(','))
-      if (!shared.length && !decision) continue
+      const proof = reviewed.get([a.id, b.id].join(','))
+      if (!shared.length && !proof) continue
       near.push({
         key: JSON.stringify(['pair-v1', a.signed, b.signed]), text: a.signed + '；' + b.signed,
-        a, b, shared, decision, similarity: dot(singles.get(a.key)!, singles.get(b.key)!),
+        a, b, shared, proof, similarity: dot(singles.get(a.key)!, singles.get(b.key)!),
       })
     }
     near.sort((x, y) => y.similarity - x.similarity)
     const direct = near.filter(p => p.shared.length).slice(0, 2)
-    paths.push(...direct, ...near.filter(p => p.decision && !direct.includes(p)).slice(0, 2))
+    paths.push(...direct, ...near.filter(p => p.proof && !direct.includes(p)).slice(0, 2))
   }
   return paths
 }
 
-export async function retrieve(db: DatabaseSync, groups: Group[], query: string, limit: number, hops: number, reviewer?: string) {
-  const reviewed: ReturnType<typeof links> = hops === 2 && limit > 3 && reviewer ? links(db, groups, reviewer) : new Map()
+export async function retrieve(db: DatabaseSync, all: Group[], query: string, limit: number, hops: number, reviewer?: string) {
+  const groups = all.filter(g => !isAssociation(g))
+  if (!groups.length) return { top: [] }
+  const reviewed = hops === 2 && limit > 3 ? associations(all, reviewer) : new Map()
   const [target] = await embed(['Instruct: Given a question, retrieve relevant memories that answer it\nQuery: ' + query])
   const singles = await vectors(db, groups)
   const ranked = groups.map(g => ({ g, score: dot(singles.get(g.key)!, target) })).sort((a, b) => b.score - a.score)
@@ -86,11 +99,11 @@ export async function retrieve(db: DatabaseSync, groups: Group[], query: string,
     }
   }
   if (!best) return { top }
-  const { a, b, shared, decision } = best
+  const { a, b, shared, proof } = best
   const picked = [...new Set([...top.slice(0, 3), a, b, ...top])].slice(0, limit)
   if (!picked.includes(a) || !picked.includes(b)) return { top }
   return {
     top: picked,
-    path: { ids: [a.id, b.id], shared, ...(decision && { reviewer, decision }) },
+    path: { ids: [a.id, b.id], shared, ...(proof && { proof }) },
   }
 }
