@@ -41,18 +41,28 @@ description: 用 MemLean MCP 保存用户要求记住的关系、偏好和判断
 
 ## 整理
 
-仅在用户明确要求整理记忆时调用 `Cognize`。保持同一 reviewer 名称，例如 `{"reviewer":"DeepSeek"}`。先读 tasks，按 groups 中的编号在 records 找到完整命题。必要时用 Query 核对。
+用户要求整理时，先调用 `Cognize`，例如 `{"reviewer":"DeepSeek"}`。按 tasks 的 groups 编号从 records 读取命题。必要时用 Query 核对。名称相似只提示值得审查。正反版本或置信度不同的记录要保留差异。
 
-- `link` 建议两组一起检索。须有具体关联依据，不能借此合并实体、等同谓词或猜测身份。
-- `skip` 无需新增检索关联。不会删除原有记录或共享实体路径。
-- `defer` 证据不足。单组内发生正反冲突或置信度变化时报告差异，只能用 defer 或 skip。
-
-原样复制每项 key，一批提交最多 8 项，理由写清依据。示例中的占位符须替换。
+确实值得一起查阅时调用 `Remember`。以下示例表示 DeepSeek 认为两条具体记忆有关联。请替换为实际主体和原始记录编号，尤其要核对 variants 中的否定与置信度。
 
 ```json
-{"reviewer":"DeepSeek","decisions":[{"key":"<任务返回的 key>","action":"defer","reason":"记录没有给出赠送者姓名。"}]}
+{"relation":"认为","args":["DeepSeek",{"relation":"关联","args":[{"ref":5},{"ref":6}]}]}
 ```
 
-提交返回下一批。tasks 为空即停止。依据已变则重新读取。说明哪些关联值得保留、哪些仍未解决。不要用 Remember 重写整理结果。
+证据不足时不要猜测身份或把未知写成否定。处理后调用 `Cognize`，原样传回已处理任务的 key，每批最多 8 项。completed 只标记进度。有新判断时可随时通过 Remember 新增命题。
 
-比较效果时用相同问题和 limit 调用 Recall。用 `hops:1` 作单跳基线，默认两跳。仅在希望采用某位审查者的意见时传同名 reviewer。引用原始编号说明变化，不把审查理由当作用户陈述。
+```json
+{"reviewer":"DeepSeek","completed":["<实际 key>"]}
+```
+
+返回下一批，tasks 为空即停止。若依据变化则重新读取。比较效果时使用相同的问题和 limit 调用 Recall。hops 为 1 时只查单条，默认两跳。指定 reviewer 时可使用该主体的关联意见。path.proof.evidence 是提供依据的命题编号。没有 proof 的路径只表示共享实体。
+
+## 校验
+
+用户问某个结论是否能推出，或多条记忆可能冲突时，用 `Check`。只选本次明确接受的记忆编号作为 premises。goal 可以是已有编号引用，也可以是待核对的命题。不要为测试先写入目标。
+
+```json
+{"premises":[14],"goal":{"relation":"关联","args":[{"ref":5},{"ref":6}]}}
+```
+
+如果第 14 条只是「DeepSeek 认为两条记录有关联」，上述目标为 unknown。不能从转述直接推出内层判断，也不能从关联推出实体相同。报告正反依据编号。conflict 表示两侧均有依据，unknown 表示两侧都未推出。
