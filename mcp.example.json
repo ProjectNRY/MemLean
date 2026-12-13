@@ -3,8 +3,8 @@
     "memlean": {
       "command": "node",
       "args": [
-        "--env-file=E:/ProjectNRY/MemLean/.env",
-        "E:/ProjectNRY/MemLean/dist/mcp.js"
+        "--env-file=/path/to/MemLean/.env",
+        "/path/to/MemLean/dist/mcp.js"
       ]
     }
   }
