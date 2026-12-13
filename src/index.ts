@@ -63,6 +63,8 @@ export interface Answer {
   readonly positive: readonly number[] | null
   /** Independently derived evidence for the explicit negation of the goal. */
   readonly negative: readonly number[] | null
+  /** Proof of the exact assertion eligible for retrieval, including any reviewer. */
+  readonly association?: readonly number[]
 }
 
 type NativeCheck = (input: string, output: Buffer, capacity: number) => number

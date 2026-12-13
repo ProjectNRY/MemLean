@@ -34,11 +34,15 @@ private def parseProposition : Nat → Json → Except String Proposition
     | "Apply" =>
       fields j ["kind", "relation", "args", "confidence"]
       let r : Relation := ⟨← identifier (← j.getObjVal? "relation") "Relation"⟩
-      let args ← (← (← j.getObjVal? "args").getArr?).toList.mapM fun arg => do
+      let args : List Argument ← (← (← j.getObjVal? "args").getArr?).toList.mapM fun arg => do
         if (← kind arg) == "Entity" then
           return .inl ⟨← identifier arg "Entity"⟩
         return .inr (← parseProposition depth arg)
       let confidence ← ((j.getObjVal? "confidence").toOption).mapM score
+      if r.id == "关联" then
+        match args with
+        | [.inr p, .inr q] => return Lib.association p q confidence
+        | _ => throw "关联 requires (Proposition, Proposition)"
       return r.apply args confidence
     | "Not" =>
       fields j ["kind", "of"]
@@ -64,8 +68,11 @@ private def run (input : String) : Except String Json := do
     | some _, none => "supported"
     | none, some _ => "refuted"
     | none, none => "unknown"
-  return Json.mkObj [("status", status), ("positive", indices result.positive),
+  let fields := [("status", status), ("positive", indices result.positive),
     ("negative", indices result.negative)]
+  if let some ev := Lib.retrievalEvidence? result then
+    return Json.mkObj (("association", indices (some ev)) :: fields)
+  return Json.mkObj fields
 
 @[export memlean_check_json]
 def checkJson (input : String) : String :=
