@@ -6,7 +6,7 @@ import { createMemLean } from './nacp.js'
 
 const { processor, tools, close } = createMemLean()
 const server = new McpServer({ name: 'memlean', version: metadata.version }, {
-  instructions: 'Remember 写命题，Recall 找候选，Query 精确查，Check 用 Lean 校验。用户要求整理时才调用 Cognize。候选和路径不代表逻辑推导。',
+  instructions: 'MemLean 负责形式化记忆。发言不自动产生赞同。Remember 只写数据库。Recall 用 agent 和 goal 独立核验，报告 sources 和 verification。readingVerification 与 Check 是假设推演。仅在用户要求整理时调用 Cognize。',
 })
 
 for (const { name, description, inputSchema } of tools) {

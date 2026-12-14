@@ -36,6 +36,7 @@ jobs:
         run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:USERPROFILE\.elan\bin"
       - run: npm ci
       - run: npm run build
+      - run: npm test
       - name: List Linux runtime dependencies
         if: runner.os == 'Linux'
         run: ldd -r dist/memlean.so

@@ -80,10 +80,10 @@ function loadCheck(): NativeCheck {
 
 // The wire format is a tree. Count repeated subexpressions as they are
 // serialized, before they can grow into an unbounded string or native stack.
-function encode(premises: readonly Proposition[], goal: Proposition): string {
+function encode(request: object): string {
   const depths = new WeakMap<object, number>()
   let remaining = 8192
-  return JSON.stringify({ premises, goal }, function (_, value: unknown) {
+  return JSON.stringify(request, function (_, value: unknown) {
     if (typeof value === 'object' && value !== null) {
       if (--remaining < 0) throw new RangeError('MemLean request exceeds 8192 objects and arrays')
       const depth = (depths.get(this) ?? 0) + 1
@@ -97,7 +97,61 @@ function encode(premises: readonly Proposition[], goal: Proposition): string {
 
 /** Check the goal and its explicit negation against exactly these premises. */
 export function check(premises: readonly Proposition[], goal: Proposition): Answer {
-  const input = encode(premises, goal)
+  return invoke<Answer>(encode({ premises, goal }))
+}
+
+export interface EvidencePath {
+  /** First the source, then the rules in order. Zero-based premise indices. */
+  steps: number[]
+  supplemental: number[]
+  bounds: [number, number]
+  confidence: number | null
+  blockers: number[]
+  zero: boolean
+}
+
+export interface Assessment {
+  status: Answer['status']
+  reliable: boolean
+  estimateConflict?: true
+  membership?: { item: string; category: string }
+  positive: EvidencePath | null
+  negative: EvidencePath | null
+}
+
+/** Exact decimal endpoints supplied by an imported Lean module. */
+export type Prior = readonly [string, string]
+
+/** Evaluate signed atoms and ground implications. Preserve quoted scores. */
+export function assess(premises: readonly Proposition[], goal: Proposition,
+  priors?: readonly (Prior | undefined)[]): Assessment {
+  return invoke<Assessment>(encode({ premises, goal, belief: true, priors }))
+}
+
+/** Open exactly one positive 认为 or 赞同 attributed to agent, as checked in Lean. */
+export function readOpinion(agent: string, opinion: Proposition): Proposition | null {
+  const out = invoke<Proposition | null>(encode({ agent: identifier(agent), opinion }))
+  if (!out) return null
+  function canonical(p: Proposition): Proposition {
+    if (p.kind === 'Not') return not(canonical(p.of))
+    if (p.kind === 'Implies') return implies(canonical(p.left), canonical(p.right))
+    if (p.kind !== 'Apply') throw Error('unsupported reading')
+    return apply(relation(p.relation.id), p.args.map(a => a.kind === 'Entity' ? entity(a.id) : canonical(a)), p.confidence)
+  }
+  return canonical(out)
+}
+
+export type Authority = { issuer: string; priority: number; time: number }
+
+export function decideAuthority(authorities: Authority[]) {
+  return invoke<number | null>(encode({ authorities }))
+}
+
+export function incompatible(compare: Proposition, others: Proposition[]) {
+  return invoke<boolean[]>(encode({ compare, others }))
+}
+
+function invoke<T>(input: string): T {
   const call = nativeCheck ??= loadCheck()
   let output = Buffer.alloc(4096)
   let size = call(input, output, output.length)
@@ -106,7 +160,7 @@ export function check(premises: readonly Proposition[], goal: Proposition): Answ
     size = call(input, output, output.length)
   }
   if (size === 0 || size > output.length) throw new Error('MemLean native call failed')
-  const result: Answer | { error: string } = JSON.parse(output.toString('utf8', 0, size - 1))
-  if ('error' in result) throw new TypeError(result.error)
-  return result
+  const result: T | { error: string } = JSON.parse(output.toString('utf8', 0, size - 1))
+  if (result && typeof result === 'object' && 'error' in result) throw new TypeError(String(result.error))
+  return result as T
 }

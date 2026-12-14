@@ -1,0 +1,199 @@
+{
+  "inputs": [
+    {
+      "relation": "喜欢",
+      "args": [
+        "CyanFalse",
+        "苹果"
+      ],
+      "confidence": 1
+    },
+    {
+      "relation": "认为",
+      "args": [
+        "Nyirusu",
+        {
+          "ref": 1
+        }
+      ],
+      "confidence": 0.8
+    },
+    {
+      "relation": "认为",
+      "args": [
+        "AgentB",
+        {
+          "ref": 1
+        }
+      ],
+      "confidence": 0.35
+    },
+    {
+      "relation": "关联",
+      "args": [
+        {
+          "ref": 2
+        },
+        {
+          "ref": 3
+        }
+      ]
+    }
+  ],
+  "expansion": [
+    {
+      "id": 4,
+      "relation": "关联",
+      "args": [
+        {
+          "ref": 2
+        },
+        {
+          "ref": 3
+        }
+      ],
+      "counts": {
+        "E": 0,
+        "P": 2,
+        "R": 1
+      }
+    },
+    {
+      "id": 4,
+      "relation": "关联",
+      "args": [
+        {
+          "relation": "认为",
+          "args": [
+            "Nyirusu",
+            {
+              "ref": 1
+            }
+          ],
+          "confidence": 0.8
+        },
+        {
+          "relation": "认为",
+          "args": [
+            "AgentB",
+            {
+              "ref": 1
+            }
+          ],
+          "confidence": 0.35
+        }
+      ],
+      "counts": {
+        "E": 2,
+        "P": 2,
+        "R": 3
+      }
+    },
+    {
+      "id": 4,
+      "relation": "关联",
+      "args": [
+        {
+          "relation": "认为",
+          "args": [
+            "Nyirusu",
+            {
+              "relation": "喜欢",
+              "args": [
+                "CyanFalse",
+                "苹果"
+              ],
+              "confidence": 1
+            }
+          ],
+          "confidence": 0.8
+        },
+        {
+          "relation": "认为",
+          "args": [
+            "AgentB",
+            {
+              "relation": "喜欢",
+              "args": [
+                "CyanFalse",
+                "苹果"
+              ],
+              "confidence": 1
+            }
+          ],
+          "confidence": 0.35
+        }
+      ],
+      "counts": {
+        "E": 6,
+        "P": 0,
+        "R": 5
+      }
+    }
+  ],
+  "views": {
+    "Nyirusu": {
+      "readings": [
+        {
+          "via": 2,
+          "content": 1,
+          "confidence": 0.8
+        }
+      ],
+      "verification": {
+        "negative": null,
+        "positive": {
+          "blockers": [],
+          "bounds": [
+            0.8,
+            0.8
+          ],
+          "confidence": 0.8,
+          "steps": [
+            2
+          ],
+          "supplemental": [],
+          "zero": false
+        },
+        "reliable": true,
+        "status": "supported"
+      }
+    },
+    "AgentB": {
+      "readings": [
+        {
+          "via": 3,
+          "content": 1,
+          "confidence": 0.35
+        }
+      ],
+      "verification": {
+        "negative": null,
+        "positive": {
+          "blockers": [],
+          "bounds": [
+            0.35,
+            0.35
+          ],
+          "confidence": 0.35,
+          "steps": [
+            3
+          ],
+          "supplemental": [],
+          "zero": false
+        },
+        "reliable": true,
+        "status": "supported"
+      }
+    },
+    "AgentC": {
+      "readings": [],
+      "verification": {
+        "negative": null,
+        "positive": null,
+        "reliable": false,
+        "status": "unknown"
+      }
+    }
+  }
+}

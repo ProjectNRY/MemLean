@@ -1,4 +1,5 @@
 import MemLean.Search
+import MemLean.Structure
 
 namespace MemLean.Lib
 
@@ -18,7 +19,8 @@ private def direct? : Proposition → Option View
   | _ => none
 
 private def scoped? : Proposition → Option View
-  | .atom ⟨"认为"⟩ (.entity e (.proposition p .nil)) _ => do
+  | .atom r (.entity e (.proposition p .nil)) _ => do
+    guard (Scope.expressesBelief r)
     match p with
     | .neg q => return { ← direct? q with reviewer := some e, opposed := true }
     | _ => return { ← direct? p with reviewer := some e }

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { Memory } from '@nyirusu/memlean/memory'
 import { entity, check, not } from '@nyirusu/memlean'
 import { defineRelation } from '@nyirusu/memlean/base'
 
@@ -56,10 +57,10 @@ test('stdio Remember and Recall across sessions with real model services', async
   const second = await save('喜欢', args, { confidence: 0.8 })
   assert.deepEqual(second.warnings, ['different_confidence'])
   const opposite = await save('喜欢', args, { confidence: 0.8, negated: true })
-  assert.ok(opposite.warnings.includes('conflict'))
+  assert.ok(opposite.warnings.includes('opposite'))
   await assert.rejects(save('喜欢', args, { confidence: -1 }))
-  await assert.rejects(save('喜欢', [{ ref: first.id }, '苹果']), /Entity, Entity/)
-  await assert.rejects(save('缺失引用', [{ ref: 9999 }]), /9999/)
+  await assert.rejects(save('喜欢', ['苹果']))
+  await assert.rejects(save('缺失引用', [{ ref: 9999 }, '苹果']), /9999/)
   const translated = await save('喜欢', ['CyanFalse', 'Apple'])
   const english = await save('Like', ['CyanFalse', 'Apple'])
   assert.deepEqual(translated.warnings, [])
@@ -78,7 +79,7 @@ test('stdio Remember and Recall across sessions with real model services', async
   assert.deepEqual(rest.records.map(r => r.id), [opposite.id, translated.id])
   assert.equal(rest.records[0].negated, true)
   assert.equal(rest.nextAfterId, null)
-  assert.deepEqual((await call('Query', { entity: '小明' })).records, [])
+  assert.equal((await call('Query', { entity: '小明' })).records.length, 2)
   assert.deepEqual((await call('Query', { id: belief.id })).records[0].args[1], quoted)
   const conflict = (await call('Cognize', { reviewer: 'A' })).tasks[0]
   assert.equal(conflict.kind, 'opposite')
@@ -96,7 +97,7 @@ test('stdio Remember and Recall across sessions with real model services', async
   ])
   assert.ok(fruit.candidates.some(c => c.variants[0].id === english.id))
   assert.ok(fruit.candidates.some(c => c.variants[0].id === translated.id))
-  assert.ok(!fruit.candidates.some(c => c.args[0] === '小明'))
+  assert.ok(fruit.candidates.every(c => c.verification.status === 'unknown'))
   const nested = (await recall('谁质疑了 AgentA？')).candidates.find(c => c.variants[0].id === challenge.id)
   assert.deepEqual(nested.args[1], { relation: '认为', args: ['AgentA', quoted] })
   for (const [query, expected] of [
@@ -138,14 +139,25 @@ test('association paths require Lean evidence and survive independently of revie
   const relation = { relation: '关联', args: [{ ref: 1 }, { ref: 2 }] }
   const opinion = { relation: '认为', args: ['A', relation] }
   const { id } = await call('Remember', opinion)
+  const host = new Memory(db)
+  host.authorize({ reviewer:'A', opinion:id, issuer:'fixture', priority:1, time:1 })
+  host.close()
+  await call('Cognize', {reviewer:'A', include:[id]})
   await client.close()
   client = await connect(db)
   assert.equal((await call('Check', { premises: [id], goal: relation })).status, 'unknown')
   assert.equal((await recall('B')).path, undefined)
   assert.deepEqual((await recall('A')).path.proof, { ids: [1, 2], reviewer: 'A', evidence: [id] })
-  const denial = await call('Remember', { ...opinion, negated: true })
-  assert.deepEqual(await call('Check', { premises: [id, denial.id], goal: opinion }),
-    { status: 'conflict', positive: [id], negative: [denial.id] })
+  // A believes ¬R. This is different from ¬(A believes R).
+  const denial = await call('Remember', { relation:'认为', args:['A', { ...relation, negated:true }] })
+  const owner = new Memory(db)
+  owner.authorize({ reviewer:'A', opinion:denial.id, issuer:'fixture', priority:1, time:2, force:true })
+  owner.close()
+  await call('Cognize', {reviewer:'A', include:[denial.id]})
+  const conflict = await call('Check', { premises: [id, denial.id], agent:'A', goal: relation })
+  assert.equal(conflict.status,'conflict')
+  assert.deepEqual(conflict.positive.steps,[id])
+  assert.deepEqual(conflict.negative.steps,[denial.id])
   assert.equal((await recall('A')).path, undefined)
   await call('Remember', { ...owns, confidence: 0.7 })
   await assert.rejects(review([key]), /依据/)

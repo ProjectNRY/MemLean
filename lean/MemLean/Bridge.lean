@@ -57,18 +57,73 @@ private def parseProposition : Nat → Json → Except String Proposition
 private def indices {Γ p} (ev : Option (Evidence Γ p)) : Json :=
   toJson (ev.map fun e => e.used.toList.mergeSort)
 
+-- All factors are finite decimals. The denominator divides 10^log2(den)
+-- since its only possible prime factors are 2 and 5.
+private def decimal (r : Rat) : Json :=
+  let e := r.den.log2
+  .num ⟨r.num * ((10 ^ e : Nat) / r.den), e⟩
+
+private def sideJson : Option Belief.Side → Json
+  | none => .null
+  | some side => Json.mkObj [
+      ("steps", toJson side.steps), ("supplemental", toJson side.supplemental),
+      ("confidence", toJson (side.bounds.value?.map decimal)),
+      ("bounds", toJson [decimal side.bounds.lo.val, decimal side.bounds.hi.val]),
+      ("blockers", toJson side.blockers), ("zero", toJson side.zero)]
+
+private def status {α β} (positive : Option α) (negative : Option β) : String :=
+  match positive, negative with
+  | some _, some _ => "conflict"
+  | some _, none => "supported"
+  | none, some _ => "refuted"
+  | none, none => "unknown"
+
+private def prior (j : Json) : Except String (Option Probability.Bounds) := do
+  if j == .null then return none
+  let #[lo, hi] ← j.getArr? | throw "expected a probability interval"
+  let lo ← score (← Json.parse (← lo.getStr?))
+  let hi ← score (← Json.parse (← hi.getStr?))
+  if lo.val > hi.val then throw "inverted probability interval"
+  return some ⟨lo, hi⟩
+
 private def run (input : String) : Except String Json := do
   let j ← Json.parse input
-  fields j ["premises", "goal"]
+  if let .ok xs := j.getObjVal? "authorities" then
+    fields j ["authorities"]
+    let rows ← (← xs.getArr?).toList.mapM fun x => do
+      return BaseLib.Authority.mk (← (← x.getObjVal? "issuer").getStr?)
+        (← (← x.getObjVal? "priority").getNat?) (← (← x.getObjVal? "time").getNat?)
+    return toJson (BaseLib.winner rows)
+  if let .ok p := j.getObjVal? "compare" then
+    fields j ["compare", "others"]
+    let a ← parseProposition 64 p
+    let others ← (← (← j.getObjVal? "others").getArr?).toList.mapM (parseProposition 64)
+    return toJson (others.map (BaseLib.incompatible a))
+  if let .ok a := j.getObjVal? "agent" then
+    fields j ["agent", "opinion"]
+    let agent : Entity := ⟨← a.getStr?⟩
+    let p ← parseProposition 64 (← j.getObjVal? "opinion")
+    let some (content, c) := Scope.readOne agent p | return .null
+    return PrivateLib.encode (← Scope.estimate content c)
+  fields j ["premises", "goal", "belief", "priors"]
   let premises ← (← (← j.getObjVal? "premises").getArr?).toList.mapM (parseProposition 64)
   let goal ← parseProposition 64 (← j.getObjVal? "goal")
+  if let some flag := (j.getObjVal? "belief").toOption then
+    if ← flag.getBool? then
+      let bounds ← match j.getObjVal? "priors" with
+        | .ok a => do (← a.getArr?).toList.mapM prior
+        | .error _ => pure []
+      let result ← Belief.assess premises goal bounds
+      let fields := (if BaseLib.estimateConflict goal result then
+        [("estimateConflict", toJson true)] else []) ++ [
+        ("status", toJson (status result.positive result.negative)), ("reliable", toJson result.reliable),
+        ("positive", sideJson result.positive), ("negative", sideJson result.negative)]
+      if let some (item, category) := BaseLib.membership? goal result then
+        let membership := Json.mkObj [("item", item.id), ("category", category.id)]
+        return Json.mkObj (("membership", membership) :: fields)
+      return Json.mkObj fields
   let result := check premises goal
-  let status := match result.positive, result.negative with
-    | some _, some _ => "conflict"
-    | some _, none => "supported"
-    | none, some _ => "refuted"
-    | none, none => "unknown"
-  let fields := [("status", status), ("positive", indices result.positive),
+  let fields := [("status", toJson (status result.positive result.negative)), ("positive", indices result.positive),
     ("negative", indices result.negative)]
   if let some ev := Lib.retrievalEvidence? result then
     return Json.mkObj (("association", indices (some ev)) :: fields)
