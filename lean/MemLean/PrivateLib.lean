@@ -1,10 +1,10 @@
-import MemLean.Belief
+import MemLean.Core.BaseLib
 import Lean.Data.Json
 
 namespace MemLean.PrivateLib
-open Lean Probability
+open Lean Probability Core.BaseLib
 
-abbrev logical := Belief.logical
+
 
 /-- The proof depends on the selected hypotheses. It is not an axiom of Lean. -/
 structure Entry where
@@ -31,17 +31,14 @@ private def ident (tag id : String) := Json.mkObj [("kind", toJson tag), ("id", 
 
 mutual
   def encode : Proposition → Json
-    | .atom r args c => Json.mkObj ([
-        ("kind", toJson "Apply"), ("relation", ident "Relation" r.id), ("args", .arr (arguments args).toArray)]
+    | .triple a r b c n => Json.mkObj ([
+        ("kind", toJson "Apply"), ("relation", ident "Relation" r.id),
+        ("args", .arr #[term a, term b]), ("negated", toJson n)]
         ++ (c.toList.map fun x => ("confidence", decimal x.val)))
-    | .neg p => Json.mkObj [("kind", toJson "Not"), ("of", encode p)]
-    | .implies a b => Json.mkObj [("kind", toJson "Implies"), ("left", encode a), ("right", encode b)]
-    | _ => .null
 
-  private def arguments : Arguments → List Json
-    | .nil => []
-    | .entity e rest => ident "Entity" e.id :: arguments rest
-    | .proposition p rest => encode p :: arguments rest
+  def term : Term → Json
+    | .entity e => ident "Entity" e.id
+    | .proposition p => encode p
 end
 
 /-- Export only the selected prior or rule. The hypotheses remain available

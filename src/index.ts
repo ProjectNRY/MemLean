@@ -6,15 +6,33 @@ export type Entity = { readonly kind: 'Entity'; readonly id: string }
 export type Relation = { readonly kind: 'Relation'; readonly id: string }
 export type Argument = Entity | Proposition
 
-export type Proposition =
-  | {
-      readonly kind: 'Apply'
-      readonly relation: Relation
-      readonly args: readonly Argument[]
-      readonly confidence?: number
-    }
-  | { readonly kind: 'Not'; readonly of: Proposition }
-  | { readonly kind: 'And' | 'Or' | 'Implies'; readonly left: Proposition; readonly right: Proposition }
+export type Pair = readonly [Argument, Argument]
+export type Proposition = {
+  readonly kind: 'Apply'
+  readonly relation: Relation
+  readonly args: Pair
+  readonly negated: boolean
+  readonly confidence?: number
+}
+
+type Slot = 'Entity' | 'Proposition' | 'Either'
+type Definition = { subject: Slot; object: Slot; meaning: string }
+const definitions = new Map<string, Readonly<Definition>>()
+
+/** The signature and meaning come from the same Lean declaration. */
+export function definition(id: string) {
+  const cached = definitions.get(id)
+  if (cached) return cached
+  const d = Object.freeze(invoke<Definition>(encode({ definition: identifier(id) })))
+  definitions.set(id, d)
+  return d
+}
+
+export function validate(id: string, left: Slot, right: Slot) {
+  const d = definition(id)
+  if ((d.subject !== 'Either' && d.subject !== left) || (d.object !== 'Either' && d.object !== right))
+    throw TypeError(id + ' 需要 (' + d.subject + ', ' + d.object + ')')
+}
 
 function identifier(id: string): string {
   if (!id.trim() || !id.isWellFormed()) throw new TypeError('Expected a nonempty Unicode identifier')
@@ -29,32 +47,52 @@ export function relation(id: string): Relation {
   return Object.freeze({ kind: 'Relation', id: identifier(id) })
 }
 
-export function apply(relation: Relation, args: readonly Argument[] = [], confidence?: number): Proposition {
-  if (confidence !== undefined && (!Number.isFinite(confidence) || confidence < 0 || confidence > 1)) {
+export function apply(predicate: Relation, args: Pair, confidence?: number, negated = false): Proposition {
+  if (predicate.kind !== 'Relation' || args.length !== 2 ||
+      args.some(a => a.kind !== 'Entity' && a.kind !== 'Apply')) throw TypeError('需要主谓宾三元组')
+  if (confidence !== undefined && (!Number.isFinite(confidence) || confidence < 0 || confidence > 1))
     throw new RangeError('Confidence must be between 0 and 1')
-  }
-  const atom = { kind: 'Apply' as const, relation, args: Object.freeze([...args]) }
+  validate(predicate.id, args[0].kind === 'Entity' ? 'Entity' : 'Proposition',
+    args[1].kind === 'Entity' ? 'Entity' : 'Proposition')
+  const atom = { kind: 'Apply' as const, relation: predicate, args: Object.freeze([args[0], args[1]] as const), negated }
   return Object.freeze(confidence === undefined ? atom : { ...atom, confidence })
 }
 
-export function not(of: Proposition): Proposition {
-  return Object.freeze({ kind: 'Not', of })
+export function canonical(p: Proposition): Proposition {
+  const term = (a: Argument): Argument => a.kind === 'Entity' ? entity(a.id) : canonical(a)
+  return apply(relation(p.relation.id), [term(p.args[0]), term(p.args[1])], p.confidence, p.negated)
 }
 
-export function and(left: Proposition, right: Proposition): Proposition {
-  return Object.freeze({ kind: 'And', left, right })
+export function not(p: Proposition): Proposition {
+  return Object.freeze({ ...p, negated: !p.negated })
 }
 
-export function or(left: Proposition, right: Proposition): Proposition {
-  return Object.freeze({ kind: 'Or', left, right })
+export function and(left: Proposition, right: Proposition) {
+  return apply(relation('且'), [left, right])
 }
 
-export function implies(left: Proposition, right: Proposition): Proposition {
-  return Object.freeze({ kind: 'Implies', left, right })
+export function or(left: Proposition, right: Proposition) {
+  return apply(relation('或'), [left, right])
 }
 
-export function equivalent(p: Proposition, q: Proposition): Proposition {
-  return and(implies(p, q), implies(q, p))
+export function implies(left: Proposition, right: Proposition, confidence?: number) {
+  return apply(relation('蕴含'), [left, right], confidence)
+}
+
+export function equivalent(left: Proposition, right: Proposition) {
+  return apply(relation('等价'), [left, right])
+}
+
+export type Pattern = { relation: string; args: [Argument | null, Argument | null]; negated: boolean }
+
+export function bind(pattern: Pattern, record: Proposition): Argument | null {
+  return invoke<Argument | null>(encode({ match: pattern, record }))
+}
+
+export function quantify(premises: Proposition[], priors: (Prior | undefined)[], pattern: Pattern,
+  quantifier: 'forall' | 'exists', domain: Argument[]) {
+  return invoke<{status: Answer['status']; instances: Assessment[]}>(
+    encode({ premises, priors, pattern, quantifier, domain }))
 }
 
 export interface Answer {
@@ -128,17 +166,15 @@ export function assess(premises: readonly Proposition[], goal: Proposition,
   return invoke<Assessment>(encode({ premises, goal, belief: true, priors }))
 }
 
-/** Open exactly one positive 认为 or 赞同 attributed to agent, as checked in Lean. */
+/** Read one attributed attitude using the BaseLib definition. */
 export function readOpinion(agent: string, opinion: Proposition): Proposition | null {
   const out = invoke<Proposition | null>(encode({ agent: identifier(agent), opinion }))
   if (!out) return null
-  function canonical(p: Proposition): Proposition {
-    if (p.kind === 'Not') return not(canonical(p.of))
-    if (p.kind === 'Implies') return implies(canonical(p.left), canonical(p.right))
-    if (p.kind !== 'Apply') throw Error('unsupported reading')
-    return apply(relation(p.relation.id), p.args.map(a => a.kind === 'Entity' ? entity(a.id) : canonical(a)), p.confidence)
-  }
   return canonical(out)
+}
+
+export function recipe(premises: Proposition[], goal: Proposition) {
+  return invoke<string>(encode({ premises, goal, recipe: true }))
 }
 
 export type Authority = { issuer: string; priority: number; time: number }

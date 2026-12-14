@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { Memory } from '../dist/memory.js'
-import { apply, entity, implies, relation } from '../dist/index.js'
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'memlean-graph-'))
@@ -36,12 +35,11 @@ function approve(m, ids) {
 
 test('event lookup, Wiki disambiguation and scoped recall share no implicit premises', async t => {
   const { path } = fixture(t)
-  const db = new DatabaseSync(path)
-  db.exec(`CREATE TABLE entities(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
-    INSERT INTO entities VALUES (23,'Alice')`)
-  t.after(() => db.close())
   const m = new Memory(path)
   t.after(() => m.close())
+  const db = new DatabaseSync(path)
+  db.exec("INSERT INTO entities(id,name) VALUES (23,'Alice')")
+  t.after(() => db.close())
   const put = (relation, a, b) => m.remember({ relation, args: [a, b] }).id
   const event = { entity: 'E0', wiki: 'Alice 购买电脑事件' }
   assert.equal(m.remember(event).stored, true)
@@ -71,15 +69,15 @@ test('event lookup, Wiki disambiguation and scoped recall share no implicit prem
   assert.equal(m.remember({ entity: 'E0', wiki: null }).stored, true)
   assert.equal(m.query({ entity: 'E0' }).entityInfo.wiki, null)
   assert.deepEqual(m.query({ entity: 'E0' }).records, context.records)
-  const fruit = put('相关', '甲', '苹果（水果）')
-  const firm = put('相关', '乙', '苹果（公司）')
+  const fruit = put('消歧义', '苹果', '苹果（水果）')
+  const firm = put('消歧义', '苹果', '苹果公司')
   const total = count(db, 'propositions')
   m.remember({ entity: '苹果（水果）', wiki: '果园种植的作物' })
-  m.remember({ entity: '苹果（公司）', wiki: '生产移动设备。MacBook 属于苹果笔记本。' })
+  m.remember({ entity: '苹果公司', wiki: '生产移动设备。MacBook 属于苹果笔记本。' })
   assert.throws(() => m.remember({ ...event, ...A }))
   assert.equal(count(db, 'propositions'), total)
   const goal = { relation: '属于类别', args: ['MacBook', '苹果笔记本'] }
-  for (const [query, id, name] of [['果园种植', fruit, '苹果（水果）'], ['移动设备', firm, '苹果（公司）']]) {
+  for (const [query, id, name] of [['果园种植', fruit, '苹果（水果）'], ['移动设备', firm, '苹果公司']]) {
     const result = await m.recall({ query, goal, limit: 1 })
     assert.equal(result.entityHints[0].entity, name)
     assert.equal(result.candidates[0].variants[0].id, id)
@@ -192,87 +190,6 @@ test('one-layer readings preserve attribution, negatives, and independent contex
   assert.equal(m.check({ agent: 'Nyirusu', premises: [bare.id], goal: p }).status, 'unknown')
   await assert.rejects(m.recall({ query: '苹果', reading: [q] }), /agent/)
   assert.throws(() => m.cognize({ reviewer: 'AgentC', reading: [q], include: [q] }), /前提/)
-})
-
-function oldDatabase(path) {
-  const db = new DatabaseSync(path)
-  db.exec(`
-    CREATE TABLE relations(id TEXT PRIMARY KEY, signature TEXT NOT NULL);
-    CREATE TABLE claims(id INTEGER PRIMARY KEY, atom TEXT NOT NULL, negated INTEGER NOT NULL,
-      body TEXT NOT NULL, UNIQUE(atom, negated));
-    CREATE TABLE adopted(reviewer TEXT, key TEXT, goal TEXT, evidence TEXT, PRIMARY KEY(reviewer,key));
-    CREATE TABLE review_progress(reviewer TEXT, key TEXT, PRIMARY KEY(reviewer,key));
-  `)
-  return db
-}
-
-test('legacy JSON, nonbinary input and an adoption are backed up without assigning an owner', async (t) => {
-  const { path, dir } = fixture(t)
-  const db = oldDatabase(path)
-  const a = apply(relation('持有'), A.args.map(entity), 0.8)
-  const b = apply(relation('可进入'), B.args.map(entity), 0.9)
-  const save = db.prepare('INSERT INTO claims VALUES (?,?,0,?)')
-  save.run(9, JSON.stringify(a), 'A')
-  save.run(10, JSON.stringify(implies(a, b)), 'B')
-  save.run(11, JSON.stringify(apply(relation('赠送'), ['朋友', '小林', '电脑'].map(entity))), 'G')
-  db.exec("INSERT INTO adopted VALUES('小澄','old','{}','{}')")
-  db.close()
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const m = new Memory(path)
-    assert.equal((await m.recall({ goal: A, agent, query: '白卡' })).verification.status, 'unknown')
-    m.close()
-  }
-  const fresh = new DatabaseSync(path)
-  t.after(() => fresh.close())
-  assert.equal(count(fresh, 'proofs'), 0)
-  assert.equal(count(fresh, 'legacy_ids'), 3)
-  assert.equal(fresh.prepare('SELECT new_id FROM legacy_ids WHERE old_id=9').get().new_id, 1)
-  assert.equal(fresh.prepare("SELECT count(*) n FROM propositions WHERE relation_id='蕴含'").get().n, 1)
-  assert.equal(fresh.prepare("SELECT count(*) n FROM propositions WHERE relation_id='⟦legacy:pair⟧'").get().n, 2)
-  const backups = readdirSync(dir).filter((f) => f.includes('.before-triples-'))
-  assert.equal(backups.length, 1)
-  const backup = new DatabaseSync(join(dir, backups[0]), { readOnly: true })
-  assert.equal(count(backup, 'adopted'), 1)
-  backup.close()
-})
-
-test('prior graph IDs migrate to triples, quotations remain addressable without claims', async (t) => {
-  const { path } = fixture(t)
-  const db = new DatabaseSync(path)
-  db.exec(`
-    CREATE TABLE entities(id INTEGER PRIMARY KEY,name TEXT);
-    CREATE TABLE relations(id TEXT PRIMARY KEY,signature TEXT);
-    CREATE TABLE propositions(id INTEGER PRIMARY KEY,relation_id TEXT REFERENCES relations(id),
-      negated INTEGER, confidence REAL, antecedent_id INTEGER, consequent_id INTEGER);
-    CREATE TABLE proposition_args(proposition_id INTEGER REFERENCES propositions(id),
-      position INTEGER,entity_id INTEGER REFERENCES entities(id),child_id INTEGER REFERENCES propositions(id));
-    CREATE TABLE claims(id INTEGER PRIMARY KEY,proposition_id INTEGER REFERENCES propositions(id));
-    CREATE TABLE library_members(reviewer TEXT,claim_id INTEGER REFERENCES claims(id));
-    INSERT INTO entities VALUES (1,'CyanFalse'),(2,'苹果'),(3,'A');
-    INSERT INTO relations VALUES ('喜欢','[]'),('认为','[]');
-    INSERT INTO propositions VALUES(10,'喜欢',0,1,NULL,NULL),(11,'认为',0,0.8,NULL,NULL);
-    INSERT INTO proposition_args VALUES (10,0,1,NULL),(10,1,2,NULL),(11,0,3,NULL),(11,1,NULL,10);
-    INSERT INTO claims VALUES(1,11);
-    INSERT INTO library_members VALUES('A',1);
-  `)
-  db.close()
-  const m = new Memory(path)
-  t.after(() => m.close())
-  assert.deepEqual(m.query({ id: 2, depth: 0 }).records[0].args, ['A', ref(1)])
-  assert.equal((await m.recall({ goal: p, agent: 'A', query: '苹果' })).verification.status, 'unknown')
-  assert.equal(m.check({ agent: 'A', premises: [2], goal: p }).positive.confidence, 0.8)
-})
-
-test('invalid legacy data rolls back atomically', (t) => {
-  const { path } = fixture(t)
-  const db = oldDatabase(path)
-  db.exec("INSERT INTO claims VALUES (1,'bad',0,'x')")
-  db.close()
-  assert.throws(() => new Memory(path), SyntaxError)
-  const old = new DatabaseSync(path)
-  assert.equal(old.prepare('SELECT atom FROM claims').get().atom, 'bad')
-  assert.equal(old.prepare("SELECT name FROM sqlite_master WHERE name='entities'").get(), undefined)
-  old.close()
 })
 
 test('Lean imports preserve the owner and selected interface without its source database', async (t) => {

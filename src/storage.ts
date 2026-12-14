@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { apply, entity, not, relation, type Argument, type Proposition } from './index.js'
+import { apply, entity, validate, relation, type Argument, type Proposition } from './index.js'
 
-export const schema = `
+const schema = `
   CREATE TABLE IF NOT EXISTS entities (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, wiki TEXT);
   CREATE TABLE IF NOT EXISTS relations (id TEXT NOT NULL PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS propositions (
@@ -54,6 +54,15 @@ export const schema = `
     reviewer TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(reviewer, key)
   );
 `
+
+export function initialize(db: DatabaseSync) {
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON')
+  const version = db.prepare('PRAGMA user_version').get()!.user_version
+  if (version !== 4 && (version !== 0 || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()))
+    throw Error('数据库格式不匹配，请为本开发版指定新的 MEMLEAN_DB')
+  db.exec('PRAGMA journal_mode = WAL')
+  if (version === 0) db.exec('BEGIN IMMEDIATE;' + schema + 'PRAGMA user_version = 4; COMMIT')
+}
 
 export function digest(key: string) {
   return createHash('sha256').update(key).digest('hex')
@@ -121,9 +130,9 @@ export class Graph {
       depth = Math.max(depth, child.depth + 1)
       return child.value
     }
-    const atom = apply(relation(p.relation), [term(p.left), term(p.right)], p.confidence)
+    const atom = apply(relation(p.relation), [term(p.left), term(p.right)], p.confidence, p.negated)
     if (size > 512 || depth > 30) throw RangeError('命题超出推演预算，请使用 Query.depth')
-    const result = { value: p.negated ? not(atom) : atom, size, depth }
+    const result = { value: atom, size, depth }
     this.nodes.set(id, result)
     return result
   }
@@ -158,8 +167,8 @@ export class Graph {
 
   put(left: Term, predicate: string, right: Term, negated = false, confidence?: number) {
     relation(predicate)
-    if ((predicate === '关联' || predicate === '蕴含') &&
-        (typeof left !== 'number' || typeof right !== 'number')) throw Error(predicate + ' 需要两个命题')
+    validate(predicate, typeof left === 'number' ? 'Proposition' : 'Entity',
+      typeof right === 'number' ? 'Proposition' : 'Entity')
     const [se, sp] = this.endpoint(left)
     const [oe, op] = this.endpoint(right)
     this.db.prepare('INSERT OR IGNORE INTO relations VALUES (?)').run(predicate)
@@ -181,17 +190,8 @@ export class Graph {
     return { id: Number(insert.lastInsertRowid), stored: true, warnings }
   }
 
-  intern(value: Proposition): number {
-    if (value.kind === 'Implies') {
-      const right = value.right.kind === 'Not' ? value.right.of : value.right
-      if (right.kind !== 'Apply') throw Error('规则后件必须是有符号的原子命题')
-      const { confidence, ...body } = right
-      return this.put(this.intern(value.left), '蕴含',
-        this.intern(value.right.kind === 'Not' ? not(body) : body), false, confidence).id
-    }
-    const p = value.kind === 'Not' ? value.of : value
-    if (p.kind !== 'Apply' || p.args.length !== 2) throw Error('需要主谓宾三元组')
+  intern(p: Proposition): number {
     const term = (a: Argument) => a.kind === 'Entity' ? a.id : this.intern(a)
-    return this.put(term(p.args[0]), p.relation.id, term(p.args[1]), value.kind === 'Not', p.confidence).id
+    return this.put(term(p.args[0]), p.relation.id, term(p.args[1]), p.negated, p.confidence).id
   }
 }

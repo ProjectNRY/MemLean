@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { saved } from './cognize.js'
-import { apply, check, entity, implies, not, relation, type Prior, type Proposition } from './index.js'
+import { canonical, check, not, recipe, type Prior, type Proposition } from './index.js'
 import type { Beliefs } from './beliefs.js'
 import { digest, type Graph } from './storage.js'
 
@@ -27,7 +27,7 @@ function score(s: string) {
 export function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string, exportInputs?: number[]) {
   const module = 'Private_' + digest(reviewer).slice(0, 24)
   const origin = graph.db.prepare('SELECT token FROM library_origin').get()!.token
-  const code = ['-- MemLean origin ' + origin, 'import MemLean.PrivateLib', '', 'open MemLean MemLean.PrivateLib', 'namespace ' + module,
+  const code = ['-- MemLean origin ' + origin, 'import MemLean.PrivateLib', '', 'open MemLean MemLean.Core.BaseLib MemLean.PrivateLib', 'namespace ' + module,
     'set_option maxRecDepth 4096', 'set_option maxHeartbeats 2000000', '']
   const nodes = new Map<string, string>()
   const symbols = new Map<string,string>()
@@ -44,14 +44,9 @@ export function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string, 
     const key = JSON.stringify(p)
     const known = nodes.get(key)
     if (known) return known
-    let expr
-    if (p.kind === 'Implies') expr = `.implies ${term(p.left)} ${term(p.right)}`
-    else if (p.kind === 'Not') expr = '.neg ' + term(p.of)
-    else if (p.kind === 'Apply') {
-      const args = p.args.map(a => a.kind === 'Entity' ? '.inl ' + symbol('Entity', a.id) : '.inr ' + term(a))
-      const c = p.confidence === undefined ? 'none' : `(some ${score(String(p.confidence))})`
-      expr = `Relation.apply ${symbol('Relation', p.relation.id)} [${args.join(', ')}] ${c}`
-    } else throw Error('私人库不支持该命题')
+    const args = p.args.map(a => a.kind === 'Entity' ? '(.entity ' + symbol('Entity', a.id) + ')' : '(.proposition ' + term(a) + ')')
+    const c = p.confidence === undefined ? 'none' : `(some ${score(String(p.confidence))})`
+    const expr = `.triple ${args[0]} ${symbol('Relation', p.relation.id)} ${args[1]} ${c} ${p.negated}`
     const name = 'p' + nodes.size
     code.push(`def ${name} : Proposition := ${expr}`)
     nodes.set(key, name)
@@ -65,17 +60,15 @@ export function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string, 
     entries.push(`given "input_${id}" ${term(beliefs.entry(id).value)}`)
   }
   for (const b of saved(graph, beliefs, reviewer)) {
-    const side = b.verification.positive ?? b.verification.negative!
-    const goal = term(b.verification.positive ? b.goal : not(b.goal))
+    const target = b.verification.positive ? b.goal : not(b.goal)
+    const goal = term(target)
     const sources = b.sources.map(id => beliefs.entry(id))
     const args = sources.map(s => term(s.value))
     const context = 'sources_' + b.key
     const theorem = 'belief_' + b.key
     code.push(`def ${context} : List Proposition := [${args.join(', ')}]`)
-    const proof = side.steps.map(id => {
-      const i = b.sources.indexOf(id)
-      return `(useSource ${context} ${args[i]} ${i} rfl)`
-    }).reduce((prev, next) => `(.modusPonens ${next} ${prev})`)
+    const proof = recipe(sources.map(s => s.value), target).replace(/#(\d+)/g, (_, i) =>
+      `(useSource ${context} ${args[Number(i)]} ${i} rfl)`)
     code.push(`theorem ${theorem} : Derivable (${context}.map logical) (logical ${goal}) :=\n  ${proof}`)
     const priors = sources.some(s => s.prior) ? sources.map(({ prior }) =>
       prior ? `some ⟨${score(prior[0])}, ${score(prior[1])}⟩` : 'none') : []
@@ -105,14 +98,6 @@ export function writeModule({ source, ...info }: ReturnType<typeof privateModule
   return info
 }
 
-// Convert the Lean wire format back to canonical JS property order for indices.
-function proposition(p: Proposition): Proposition {
-  if (p.kind === 'Not') return not(proposition(p.of))
-  if (p.kind === 'Implies') return implies(proposition(p.left), proposition(p.right))
-  if (p.kind !== 'Apply') throw Error('私人库包含不支持的命题')
-  return apply(relation(p.relation.id), p.args.map(a => a.kind === 'Entity' ? entity(a.id) : proposition(a)), p.confidence)
-}
-
 // Only operator-configured, trusted Lean source files can be compiled.
 // No MCP parameter is ever interpreted as a path, module name or Lean code.
 export function importModule(path: string, generated?: string) {
@@ -140,13 +125,14 @@ export function importModule(path: string, generated?: string) {
     writeFileSync(join(tmp, 'Load.lean'), `import ${module}\ndef main : IO Unit := MemLean.PrivateLib.emit ${module}.library\n`)
     const data: { key: string; value: Proposition; prior?: Prior }[] = JSON.parse(run('--run', 'Load.lean'))
     return data.map(row => {
-      const value = proposition(row.value)
+      const value = canonical(row.value)
       check([], value)
       return { id: 'lib:' + module + ':' + row.key, value, prior: row.prior }
     })
   } catch (err) {
     const detail = err as { stdout?: string; message: string }
-    throw Error('导入私人库失败 ' + module + '。请检查 Lean ' + version + ' 和模块定义。' + (detail.stdout || detail.message))
+    const label = module.startsWith('Public_') ? '公共库' : '私人库'
+    throw Error('导入' + label + '失败 ' + module + '。请检查 Lean ' + version + ' 和模块定义。' + (detail.stdout || detail.message))
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

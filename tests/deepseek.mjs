@@ -132,7 +132,7 @@ async function privateCycle() {
   if (!key) throw Error('private adoption failed')
   delete config.permission.memlean_Cognize
   config.permission.memlean_Check = 'allow'
-  const next = await runOpenCode('先用 memlean_Recall，reviewer 小澄，查“小林可进入北馆吗”。从 personal 中找到已收纳信念。再调用 memlean_Check，用 belief:true，premises 传这个 {reviewer,key} 对象及规则意见编号 ' + readId + ' 和 ' + noEntry + '，goal 为 可查阅(小林,北馆档案)。最后只回复概率数字。')
+  const next = await runOpenCode('先用 memlean_Recall，agent 小澄，查“小林可进入北馆吗”。从 personal 中找到已收纳信念。再调用 memlean_Check，用 belief:true，premises 传这个 {reviewer,key} 对象及规则意见编号 ' + readId + ' 和 ' + noEntry + '，goal 为 可查阅(小林,北馆档案)。最后只回复概率数字。')
   const replay = calls(next).find(c => c.tool === 'memlean_Check')
   const text = next.filter(e => e.type === 'text').map(e => e.part.text).join('').trim()
   const passed = !!replay && replay.input.premises.some(p => p.reviewer === reviewer && p.key === key)
@@ -182,10 +182,10 @@ async function eventsAndWiki() {
     const via = memory.remember({ ...atom('认为', reviewer, { ref: first }), confidence: 0.8 }).id
     memory.authorize({ reviewer, opinion: via, issuer: 'fixture', priority: 1, time: 1 })
     memory.cognize({ reviewer, include: [via] })
-    fruit = put('代号', '苹果甲', '红桥')
-    firm = put('代号', '苹果乙', '蓝桥')
-    memory.remember({ entity: '苹果甲', wiki: '果园种植的水果' })
-    memory.remember({ entity: '苹果乙', wiki: '生产移动设备的厂商。MacBook 属于苹果笔记本。' })
+    fruit = put('消歧义', '苹果', '苹果（水果）')
+    firm = put('消歧义', '苹果', '苹果公司')
+    memory.remember({ entity: '苹果（水果）', wiki: '果园种植的水果' })
+    memory.remember({ entity: '苹果公司', wiki: '生产移动设备的厂商。MacBook 属于苹果笔记本。' })
   } finally { memory.close() }
   console.log(JSON.stringify({ model, embedding: settings.MEMLEAN_EMBEDDING_MODEL, decision: settings.MEMLEAN_DECISION_MODEL }))
   let passed = 0
@@ -194,9 +194,9 @@ async function eventsAndWiki() {
     if (r.correct) passed++
   }
   for (const [question, id, expected] of [
-    ['果园种植的苹果代号是什么', fruit, '红桥'], ['生产移动设备的苹果代号是什么', firm, '蓝桥'],
+    ['果园种植的苹果指哪个实体', fruit, '苹果（水果）'], ['生产移动设备的苹果指哪个实体', firm, '苹果公司'],
   ]) {
-    const { input, result, text } = await ask('只调用一次 memlean_Recall，limit=1，原样传入 query。参考 entityHints 消歧，只回答候选记录中的代号，无标点。问题：' + question)
+    const { input, result, text } = await ask('只调用一次 memlean_Recall，limit=1，原样传入 query。参考 entityHints 消歧，只回答所指实体的完整名称，保留名称里的括号，无标点。问题：' + question)
     const hit = result.candidates[0]?.variants.some(v => v.id === id)
     record({ question, hit, hint: result.entityHints?.[0]?.entity, text,
       correct: input.query === question && input.limit === 1 && hit && text === expected })
@@ -217,8 +217,29 @@ async function eventsAndWiki() {
   const text = events.filter(e => e.type === 'text').map(e => e.part.text).join('').trim()
   record({ inputs, text, correct: inputs[0]?.references === buy && inputs[0]?.relation === '发生在' &&
     ['E0', 'E1'].every(name => inputs.some(i => i.entity === name)) && text.replace(/\s/g, '') === '[5000,4200]' })
-  console.log(JSON.stringify({ passed, cases: 7, degraded: scores.degraded }))
-  if (passed !== 7 || scores.degraded) process.exitCode = 1
+  const extra = new Memory(db)
+  let development
+  try {
+    development = extra.remember(atom('开发','苹果公司','iPhone')).id
+  } finally { extra.close() }
+  const product = await ask('只调用一次 memlean_Recall，query 用“苹果公司开发了什么”，pattern 用开发关系，主语为苹果公司，宾语用变量产品。只回复 matches 中绑定的产品名。')
+  const match = product.result.matches?.[0]
+  record({ binding: match?.binding, text:product.text, correct:match?.id === development &&
+    match.binding?.产品 === 'iPhone' && product.text === 'iPhone' })
+  config.permission.memlean_Check = 'allow'
+  for (const [op, expected] of [['exists','supported'],['forall','unknown']]) {
+    const events = await runOpenCode('只调用一次 memlean_Check，premises 仅传 [' + development +
+      ']，pattern 的关系为开发，主语用变量主体，宾语为 iPhone。domain 依次为苹果公司、苹果（水果）。quantifier 用 ' +
+      op + '。仅回答顶层 status 的英文值。')
+    const call = events.find(e => e.type === 'tool_use' && e.part.tool === 'memlean_Check')?.part.state
+    const answer = events.filter(e => e.type === 'text').map(e => e.part.text).join('').trim()
+    const result = call?.status === 'completed' && JSON.parse(call.output)
+    record({ op, status:result?.status, text:answer, correct:result?.quantifier === op &&
+      result.status === expected && answer === expected &&
+      isDeepStrictEqual(result.instances.map(i => i.status), ['supported','unknown']) })
+  }
+  console.log(JSON.stringify({ passed, cases: 10, degraded: scores.degraded }))
+  if (passed !== 10 || scores.degraded) process.exitCode = 1
 }
 
 const tasks = [
@@ -276,8 +297,8 @@ async function baseline() {
     } finally { memory.close() }
     console.log(JSON.stringify({
       model, inputs: facts.length, ids: ids.slice(1),
-      embedding: settings.MEMLEAN_EMBEDDING_URL ? settings.MEMLEAN_EMBEDDING_MODEL || 'Qwen3-Embedding-8B' : null,
-      decision: settings.MEMLEAN_DECISION_URL ? settings.MEMLEAN_DECISION_MODEL || 'llama-server' : null,
+      embedding: settings.MEMLEAN_EMBEDDING_URL ? settings.MEMLEAN_EMBEDDING_MODEL || 'text-embedding-3-small' : null,
+      decision: settings.MEMLEAN_DECISION_URL ? settings.MEMLEAN_DECISION_MODEL || 'jev-latest' : null,
     }))
   }
   for (const [i, task] of (privateOnly ? [] : tasks).entries()) {

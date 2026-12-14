@@ -1,18 +1,17 @@
 import { mkdirSync, readFileSync } from 'node:fs'
-import { delimiter, dirname } from 'node:path'
+import { basename, delimiter, dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { apply, check, entity, implies, not, readOpinion, relation,
+import { apply, bind, check, entity, implies, quantify, readOpinion, relation, definition, type Pattern,
   type Argument, type Prior, type Proposition } from './index.js'
 import { activeIds, authorize, grant, ledger, manage } from './lifecycle.js'
 import { provenance, recordSource, source } from './provenance.js'
-import { Beliefs, evaluate, key, type Entry } from './beliefs.js'
+import { Beliefs, evaluate, key, mapEvidence, type Entry } from './beliefs.js'
 import { choose } from './models.js'
 import { cognize, review, reviewer, saved, savedBelief } from './cognize.js'
 import { isAssociation, isAttitude } from './associations.js'
-import { initialize } from './migrate.js'
-import { Graph, digest, schema, type Term } from './storage.js'
+import { Graph, digest, initialize, type Term } from './storage.js'
 import { importModule, privateModule, writeModule } from './private.js'
 import { entityHints, retrieve } from './retrieval.js'
 
@@ -23,16 +22,17 @@ const fields = {
   negated: z.boolean().optional(),
 }
 const symbol = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/)
-const axiom = z.strictObject({ ...fields, args: z.array(name).length(2) })
+const axiom = z.strictObject({ ...fields, args: z.tuple([name, name]) })
 const baseLib = z.strictObject({
   name: symbol,
   axioms: z.array(axiom.extend({ id: symbol, when: axiom.optional() })).max(128),
 })
 const recordId = z.union([z.int().positive(), z.string().regex(/^lib:[a-zA-Z0-9_-]{1,64}:[a-zA-Z0-9_-]{1,64}$/)])
 const reference = z.strictObject({ ref: recordId })
-const quoted = z.strictObject({ ...fields, args: z.array(z.union([name, reference])).length(2) })
+const pair = <T extends z.ZodType>(t: T) => z.array(t).length(2).transform(a => [a[0], a[1]] as [z.output<T>, z.output<T>])
+const quoted = z.strictObject({ ...fields, args: pair(z.union([name, reference])) })
 const literal = z.strictObject({
-  ...fields, args: z.array(z.union([name, quoted, reference])).length(2),
+  ...fields, args: pair(z.union([name, quoted, reference])),
 })
 const target = z.union([reference, literal])
 const statement = literal.extend({ source: source.optional(), when: target.optional(), agent: reviewer.optional() })
@@ -46,29 +46,35 @@ export const remember = z.strictObject({ ...statement.shape, ...article.shape })
     ? v.relation !== undefined && v.args !== undefined
     : v.entity !== undefined && v.wiki !== undefined && Object.keys(v).length === 2,
   '请提供 relation 和 args，或单独提供 entity 和 wiki')
+const endpoint = z.union([name, reference])
+const variable = z.strictObject({ var: name })
+const pattern = z.strictObject({
+  relation: name, negated: z.boolean().optional(), args: pair(z.union([endpoint, variable])),
+})
+type QueryPattern = z.infer<typeof pattern>
 export const verify = z.strictObject({
   premises: z.array(z.union([recordId, savedBelief])).max(128),
-  goal: target, agent: reviewer.optional(), belief: z.boolean().optional(),
+  goal: target.optional(), pattern: pattern.optional(), quantifier: z.enum(['forall','exists']).optional(),
+  domain: z.array(endpoint).min(1).max(32).optional(), agent: reviewer.optional(), belief: z.boolean().optional(),
 })
 export const recall = z.strictObject({
   goal: target.optional(), query: z.string().trim().min(1).max(400),
   limit: z.int().min(1).max(8).optional(), hops: z.int().min(1).max(2).optional(),
-  reviewer: reviewer.optional(), agent: reviewer.optional(),
+  agent: reviewer.optional(), pattern: pattern.optional(),
   reading: z.array(z.int().positive()).max(4096).optional(),
 })
 export const query = z.strictObject({
   id: recordId.optional(), library: z.boolean().optional(), agent: reviewer.optional(),
-  references: z.int().positive().optional(),
+  pattern: pattern.optional(), references: z.int().positive().optional(),
   entity: name.optional(), relation: name.optional(), depth: z.int().min(0).max(64).optional(),
   afterId: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional(),
 })
 
 type Input = z.infer<typeof statement>
 type Ref = z.infer<typeof reference>
-type Atom = Extract<Proposition, { kind: 'Apply' }>
 type Variant = { id: number; confidence?: number; negated: boolean }
 export type Group = {
-  id: number; key: string; atom: Atom; variants: Variant[]
+  id: number; key: string; atom: Proposition; variants: Variant[]
   entities: string[]; text: string; signed: string
   candidate: { relation: string; args: (string | object)[]; variants: Variant[] }
 }
@@ -79,47 +85,16 @@ function describe(arg: Proposition): object
 function describe(arg: Argument): string | object
 function describe(arg: Argument): string | object {
   if (arg.kind === 'Entity') return arg.id
-  if (arg.kind === 'Implies') return { ...describe(arg.right), when: describe(arg.left) }
-  const atom = arg.kind === 'Not' ? arg.of : arg
-  if (atom.kind !== 'Apply') throw new Error('仅支持关系应用和显式否定')
-  return {
-    relation: atom.relation.id,
-    args: atom.args.map(describe),
-    confidence: atom.confidence,
-    ...(arg.kind === 'Not' && { negated: true }),
-  }
+  return { relation: arg.relation.id, args: arg.args.map(describe), confidence: arg.confidence,
+    ...(arg.negated && { negated: true }) }
 }
 
 function render(arg: Argument): string {
   if (arg.kind === 'Entity') return arg.id
-  if (arg.kind === 'Implies') return '若「' + render(arg.left) + '」则「' + render(arg.right) + '」'
-  if (arg.kind === 'Not') return '并非「' + render(arg.of) + '」'
-  if (arg.kind !== 'Apply') throw new Error('仅支持关系应用和显式否定')
-  const score = arg.confidence === undefined ? '' : `（置信度 ${arg.confidence}）`
-  const args = arg.args.map(value => value.kind === 'Entity' ? value.id : `「${render(value)}」`)
-  if (args.length === 2) return `${args[0]} ${arg.relation.id} ${args[1]}${score}`
-  return `${arg.relation.id}(${args.join(', ')})${score}`
-}
-
-// Lower the explicit triple into the existing Lean rule calculus only in
-// premise position. A quoted rule cannot fire while it is a child.
-function premise(p: Proposition): Proposition {
-  if (p.kind !== 'Apply' || p.relation.id !== '蕴含') return p
-  const [a, b] = p.args
-  if (a.kind === 'Entity' || b.kind === 'Entity') throw Error('蕴含需要两个命题')
-  const atom = b.kind === 'Not' ? b.of : b
-  if (atom.kind !== 'Apply' || atom.relation.id === '蕴含' ||
-      (a.kind === 'Apply' && a.relation.id === '蕴含')) throw Error('推演仅支持单前提原子规则')
-  const right = apply(atom.relation, atom.args, p.confidence)
-  return implies(a, b.kind === 'Not' ? not(right) : right)
-}
-
-function asTriple(value: Proposition): Proposition {
-  if (value.kind !== 'Implies') return value
-  const right = value.right.kind === 'Not' ? value.right.of : value.right
-  if (right.kind !== 'Apply') throw Error('规则后件需要原子命题')
-  const { confidence, ...body } = right
-  return apply(relation('蕴含'), [value.left, value.right.kind === 'Not' ? not(body) : body], confidence)
+  const score = arg.confidence === undefined ? '' : '（置信度 ' + arg.confidence + '）'
+  const args = arg.args.map(value => value.kind === 'Entity' ? value.id : '「' + render(value) + '」')
+  const text = args[0] + ' ' + arg.relation.id + ' ' + args[1] + score
+  return arg.negated ? '并非「' + text + '」' : text
 }
 
 export class Memory {
@@ -131,15 +106,23 @@ export class Memory {
     mkdirSync(dirname(path), { recursive: true })
     this.db = new DatabaseSync(path)
     try {
-      initialize(this.db, schema)
+      initialize(this.db)
       this.graph = new Graph(this.db)
-      if (process.env.MEMLEAN_BASELIB) {
+      if (process.env.MEMLEAN_BASELIB?.endsWith('.lean')) {
+        const path = process.env.MEMLEAN_BASELIB
+        if (!/^Public_[a-zA-Z0-9_]+\.lean$/.test(basename(path))) throw Error('公共模块须命名为 Public_*.lean')
+        for (const { id, value, prior } of importModule(path)) {
+          recordId.parse(id)
+          if (this.libraries.has(id)) throw Error('重复公理编号 ' + id)
+          this.libraries.set(id, { value, prior })
+        }
+      } else if (process.env.MEMLEAN_BASELIB) {
         const lib = baseLib.parse(JSON.parse(readFileSync(process.env.MEMLEAN_BASELIB, 'utf8')))
         for (const input of lib.axioms) {
           const id = 'lib:' + lib.name + ':' + input.id
           if (this.libraries.has(id)) throw Error('重复公理编号 ' + id)
           const atom = this.resolve(input)
-          const value = input.when ? implies(this.resolve(input.when), atom) : premise(atom)
+          const value = input.when ? implies(this.resolve(input.when), this.resolve({ ...input, confidence: undefined }), input.confidence) : atom
           check([], value)
           this.libraries.set(id, { value })
         }
@@ -177,19 +160,26 @@ export class Memory {
 
   private resolve(arg: Input | Ref, agent?: string): Proposition {
     if ('ref' in arg) return typeof arg.ref === 'string'
-      ? asTriple(this.lib(arg.ref, agent).value) : this.graph.get(arg.ref)
-    const args = arg.args.map(v => typeof v === 'string' ? entity(v) : this.resolve(v, agent))
-    const atom = apply(relation(arg.relation), args, arg.confidence)
-    return arg.negated ? not(atom) : atom
+      ? this.lib(arg.ref, agent).value : this.graph.get(arg.ref)
+    const term = (v: Input['args'][number]) => typeof v === 'string' ? entity(v) : this.resolve(v, agent)
+    return apply(relation(arg.relation), [term(arg.args[0]), term(arg.args[1])], arg.confidence, arg.negated)
   }
 
-  // Supply an inner rule to Lean only when it is the object being read.
+  private template(input: QueryPattern, agent?: string) {
+    const q = pattern.parse(input)
+    const vars = new Set(q.args.flatMap(v => typeof v === 'object' && 'var' in v ? [v.var] : []))
+    if (vars.size !== 1) throw Error('查询需要一个变量名，可在两端重复使用')
+    const term = (v: QueryPattern['args'][number]) =>
+      typeof v === 'string' ? entity(v) : 'ref' in v ? this.resolve(v, agent) : null
+    const wire: Pattern = { relation:q.relation, negated:!!q.negated, args:[term(q.args[0]), term(q.args[1])] }
+    return { name: [...vars][0], wire }
+  }
+
   private read(id: number, agent: string): Entry | undefined {
     // Filter by the root before touching any potentially large foreign quotation.
     const p = this.graph.row(id)
     if (p.negated || p.left !== agent || !isAttitude(p.relation) || typeof p.right !== 'number') return
-    const content = premise(this.graph.get(p.right))
-    const opinion = apply(relation(p.relation), [entity(p.left), content], p.confidence)
+    const opinion = this.graph.get(id)
     const value = readOpinion(agent, opinion)
     if (value) return { id, value }
   }
@@ -223,7 +213,8 @@ export class Memory {
     return authorize(this.graph, data, this.read(data.opinion, data.reviewer))
   }
 
-  check({ premises: selection, goal, belief, agent }: z.infer<typeof verify>) {
+  check(input: z.infer<typeof verify>) {
+    const { premises: selection, goal, belief, agent, pattern, quantifier, domain } = verify.parse(input)
     const rows = new Map<number | string, Entry>()
     const owners = new Set(selection.flatMap(s => typeof s === 'object' ? [s.reviewer] : []))
     if (agent) owners.add(agent)
@@ -244,14 +235,24 @@ export class Memory {
         if (row) rows.set(ref, row)
       } else {
         const value = this.graph.get(ref)
-        rows.set(ref, { id: ref, value: belief ? premise(value) : value })
+        rows.set(ref, { id: ref, value })
       }
     }
     if (rows.size > 128) throw Error('展开后前提超过 128 条')
+    if (pattern || quantifier || domain) {
+      if (goal || !pattern || !quantifier || !domain) throw Error('量化查询使用 pattern、quantifier 和 domain，省略 goal')
+      const { name, wire } = this.template(pattern, scope)
+      const values = [...rows.values()]
+      const result = quantify(values.map(v => v.value), values.map(v => v.prior), wire, quantifier,
+        domain.map(t => typeof t === 'string' ? entity(t) : this.resolve(t, scope)))
+      return { status: result.status, quantifier, instances: result.instances.map((v, i) =>
+        ({ binding: { [name]: domain[i] }, ...mapEvidence(values, v) })) }
+    }
+    if (!goal) throw Error('缺少目标命题')
     const target = this.resolve(goal, scope)
     if (belief || scope) return evaluate([...rows.values()], target)
     const ids = [...rows.keys()]
-    const result = check([...rows.values()].map(r => asTriple(r.value)), target)
+    const result = check([...rows.values()].map(r => r.value), target)
     const map = (indices: readonly number[] | null) => indices?.map(i => ids[i]) ?? null
     return {
       status: result.status, positive: map(result.positive), negative: map(result.negative),
@@ -281,14 +282,13 @@ export class Memory {
       let predicate = parsed.relation, sign = parsed.negated, c = parsed.confidence
       if (parsed.when) {
         const left = put(parsed.when)
-        if (this.graph.row(left).relation === '蕴含') throw Error('规则前提不能引用另一条规则')
         r = this.graph.put(l, predicate, r, sign).id
         l = left
         predicate = '蕴含'
         sign = false
       }
       if (parsed.agent) {
-        const rule = predicate === '蕴含'
+        const rule = !sign && ['implies','requires'].includes(definition(predicate).meaning)
         r = this.graph.put(l, predicate, r, sign, rule ? c : 1).id
         l = parsed.agent
         predicate = '认为'
@@ -305,7 +305,14 @@ export class Memory {
     }
   }
 
-  query({ id, library, entity, relation, references, agent, depth = 6, afterId = 0, limit = 12 }: z.infer<typeof query>) {
+  query({ id, library, entity, relation, references, agent, pattern, depth = 6, afterId = 0, limit = 12 }: z.infer<typeof query>) {
+    const template = pattern && this.template(pattern, agent)
+    const match = (p: Proposition) => {
+      if (!template) return {}
+      const x = bind(template.wire, p)
+      if (!x) return null
+      return { binding: { [template.name]: x.kind === 'Entity' ? x.id : describe(x) } }
+    }
     if (library || typeof id === 'string') {
       if (references !== undefined) throw Error('references 只支持本地命题编号')
       const beliefs = this.context(agent)
@@ -314,23 +321,21 @@ export class Memory {
         if (id !== undefined && id !== item.id) continue
         const ref = typeof item.id === 'number' ? { id:item.id, via:item.id, kind:'input' } :
           { id:item.id, ...(item.prior && {bounds:item.prior.map(Number)}) }
-        rows.push({ ref, value:asTriple(item.value) })
+        rows.push({ ref, value:item.value })
       }
       if (agent && id === undefined) {
         for (const proof of saved(this.graph, beliefs, agent)) {
           rows.push({ref:{ kind:'proof', reviewer:agent, key:proof.key, evidence:proof.sources }, value:proof.goal})
         }
       }
-      const matches = rows.filter(({value}) => {
-        const atom = value.kind === 'Not' ? value.of : value
-        if (relation && (atom.kind !== 'Apply' || atom.relation.id !== relation)) return false
-        return !entity || (atom.kind === 'Apply' && atom.args.some(a => a.kind === 'Entity' && a.id === entity))
+      const matches = rows.flatMap(({ ref, value }) => {
+        if (relation && value.relation.id !== relation) return []
+        if (entity && !value.args.some(a => a.kind === 'Entity' && a.id === entity)) return []
+        const binding = match(value)
+        return binding ? [{ ...ref, ...describe(value), ...binding }] : []
       })
       const end = afterId + limit
-      return {
-        records: matches.slice(afterId, end).map(({ ref, value }) => ({ ...ref, ...describe(value) })),
-        nextAfterId: matches.length > end ? end : null,
-      }
+      return { records: matches.slice(afterId, end), nextAfterId: matches.length > end ? end : null }
     }
     const conditions = ['id > ?']
     const values: (number | string)[] = [afterId]
@@ -344,19 +349,30 @@ export class Memory {
       conditions.push('EXISTS (SELECT 1 FROM entities e WHERE e.id IN (subject_entity,object_entity) AND e.name = ?)')
       values.push(entity)
     }
-    const rows = this.db.prepare(`SELECT id FROM propositions WHERE ${conditions.join(' AND ')}
-      ORDER BY id LIMIT ?`).all(...values, limit + 1)
-    return {
-      ...(entity !== undefined && { entityInfo: this.graph.entityInfo(entity) }),
-      records: rows.slice(0, limit).map(row => this.graph.expand(Number(row.id), depth)),
-      nextAfterId: rows.length > limit ? rows[limit - 1].id : null,
+    if (template) {
+      conditions.push('relation_id = ? AND negated = ?')
+      values.push(template.wire.relation, Number(template.wire.negated))
     }
+    const rows = this.db.prepare(`SELECT id FROM propositions WHERE ${conditions.join(' AND ')} ORDER BY id`)
+    const records = []
+    let nextAfterId: number | null = null
+    for (const row of rows.iterate(...values)) {
+      const current = Number(row.id)
+      const binding = template ? match(this.graph.get(current)) : {}
+      if (!binding) continue
+      if (records.length === limit) {
+        nextAfterId = records[limit - 1].id
+        break
+      }
+      records.push({ ...this.graph.expand(current, depth), ...binding })
+    }
+    return { ...(entity !== undefined && { entityInfo: this.graph.entityInfo(entity) }), records, nextAfterId }
   }
 
   private snapshot() {
     let skipped = 0
-    const bodies = new Map<string, { atom: Atom; variants: Variant[] }>()
-    for (const row of this.db.prepare("SELECT id FROM propositions WHERE relation_id <> '蕴含' ORDER BY id").iterate()) {
+    const bodies = new Map<string, { atom: Proposition; variants: Variant[] }>()
+    for (const row of this.db.prepare("SELECT id FROM propositions ORDER BY id").iterate()) {
       let value: Proposition
       try {
         value = this.graph.get(Number(row.id))
@@ -365,12 +381,11 @@ export class Memory {
         skipped++
         continue
       }
-      const atom = value.kind === 'Not' ? value.of : value
-      if (atom.kind !== 'Apply') continue
-      const { confidence, ...body } = atom
+      const { confidence, ...rest } = value
+      const body = { ...rest, negated: false }
       const key = JSON.stringify(body)
       const group = bodies.get(key) ?? { atom: body, variants: [] as Variant[] }
-      group.variants.push({ id: Number(row.id), negated: value.kind === 'Not', confidence })
+      group.variants.push({ id: Number(row.id), negated: value.negated, confidence })
       bodies.set(key, group)
     }
     const groups: Group[] = [...bodies].map(([key, { atom, variants }]) => {
@@ -420,11 +435,10 @@ export class Memory {
     }
   }
 
-  async recall({ query, limit = 5, hops = 2, reviewer, agent, reading, goal }: z.infer<typeof recall>) {
-    if (agent && reviewer && agent !== reviewer) throw Error('agent 与 reviewer 必须指同一主体')
-    const scope = agent ?? reviewer
+  async recall({ query, limit = 5, hops = 2, agent: scope, reading, goal, pattern }: z.infer<typeof recall>) {
+    const matched = pattern && this.query({ pattern, agent:scope, limit, depth:0 })
     const input = reading ?? (scope ? this.selected(scope) : undefined)
-    if (reading && !scope) throw Error('reading 需要 agent 或 reviewer')
+    if (reading && !scope) throw Error('reading 需要 agent')
     const { groups, skipped } = this.snapshot()
     const beliefs = this.context(scope)
     const opinions = scope ? [...new Set(input)].flatMap(id => this.read(id, scope) ?? []) : []
@@ -434,7 +448,7 @@ export class Memory {
     const readingVerification = target && scenario?.verify(target)
     const goalIds = target && (goal && 'ref' in goal && typeof goal.ref === 'number'
       ? [goal.ref] : groups.filter(g => g.key === key(target)).flatMap(g =>
-          g.variants.filter(v => v.negated === (target.kind === 'Not')).map(v => v.id)))
+          g.variants.filter(v => v.negated === target.negated).map(v => v.id)))
     const sources = goalIds && provenance(this.graph, goalIds)
     // Evidence has its own origin. A report about an antecedent must never
     // be presented as a report about the conclusion.
@@ -455,12 +469,9 @@ export class Memory {
         sources: provenance(this.graph, typeof content === 'number' ? [via, content] : [via]) })
     }
     const matches = (goal: Proposition) => {
-      const atom = goal.kind === 'Not' ? goal.of : goal
-      const explicit = target?.kind === 'Not' ? target.of : target
-      return atom.kind === 'Apply' && (query.includes(atom.relation.id) ||
-        atom.args.some(a => a.kind === 'Entity' && query.includes(a.id)) ||
-        (explicit?.kind === 'Apply' && explicit.relation.id === atom.relation.id &&
-          JSON.stringify(explicit.args) === JSON.stringify(atom.args)))
+      return query.includes(goal.relation.id) ||
+        goal.args.some(a => a.kind === 'Entity' && query.includes(a.id)) ||
+        (target?.relation.id === goal.relation.id && JSON.stringify(target.args) === JSON.stringify(goal.args))
     }
     const personal = scope ? saved(this.graph, beliefs, scope).filter(b => matches(b.goal))
       .slice(0, limit).map(b => ({ key: b.key, goal: describe(b.goal), verification: b.verification })) : []
@@ -469,6 +480,19 @@ export class Memory {
       .slice(0, limit).map(b => ({ id: b.id, goal: describe(b.value), verification: beliefs.verify(b.value) }))
     const knowledge = beliefs.expand(query)
     const search = [query, ...knowledge.map(hint => hint.item)].join(' ')
+    const senses = new Map<string, { label:string; entity:string; via:number|string }>()
+    const suggest = (p: Proposition, via: number|string) => {
+      if (p.negated || definition(p.relation.id).meaning !== 'disambiguates') return
+      const [label, item] = p.args
+      if (label.kind !== 'Entity' || item.kind !== 'Entity' || !query.includes(label.id)) return
+      const k = JSON.stringify([label.id,item.id])
+      if (label.id !== item.id && !senses.has(k)) senses.set(k,{label:label.id,entity:item.id,via})
+    }
+    for (const entry of beliefs.entries()) suggest(entry.value, entry.id)
+    for (const group of groups) {
+      const variants = group.variants
+      if (!variants.some(v => v.negated)) suggest(group.atom, group.id)
+    }
     const hints = entityHints(this.db, query)
     const { top, path, warnings = [] } = await retrieve(this.db, groups, search, limit, hops, hints, scope, beliefs.localIds())
     if (skipped) warnings.push('oversized_candidates_skipped')
@@ -479,7 +503,8 @@ export class Memory {
       const p = this.graph.row(Number(id))
       return matches(value) ? [{ via: id, content: p.right, confidence: p.confidence }] : []
     }).slice(0, limit)
-    const result = { candidates, ...(scope && { agent: scope, readings }), ...(verification && { verification, sources }), ...(evidence.length && { evidence }), ...(readingVerification && { readingVerification }), ...(path && { path }),
+    const result = { candidates, ...(matched && { matches: matched.records, nextAfterId: matched.nextAfterId }), ...(scope && { agent: scope, readings }), ...(verification && { verification, sources }), ...(evidence.length && { evidence }), ...(readingVerification && { readingVerification }), ...(path && { path }),
+      ...(senses.size && { senses: [...senses.values()].slice(0,32) }),
       ...(hints.length && { entityHints: hints.slice(0, limit).map(({ entity, excerpt }) => ({ entity, excerpt })) }),
       ...(personal.length && { personal }), ...(imported.length && { imported }),
       ...(knowledge.length && { knowledge }), ...(warnings.length && { warnings }) }

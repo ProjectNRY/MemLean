@@ -1,15 +1,30 @@
 import { createHash } from 'node:crypto'
-import { assess, type EvidencePath, type Prior, type Proposition } from './index.js'
+import { assess, definition, type Assessment, type EvidencePath, type Prior, type Proposition } from './index.js'
 
 export type Entry = { id: number | string; value: Proposition; prior?: Prior }
 
 // Ignore polarity and only the outer score when looking up BOTH sides.
 // Quotes are opaque. The index only selects premises, Lean derives all answers.
-function subject(value: Proposition) {
-  const atom = value.kind === 'Not' ? value.of : value
-  if (atom.kind !== 'Apply') throw Error('信念校验的目标和规则两端必须是关系命题或其显式否定')
-  const { confidence, ...body } = atom
-  return body
+function subject(value: Proposition): Proposition {
+  const { confidence, ...body } = value
+  return { ...body, negated:false }
+}
+
+export function connective(value: Proposition) {
+  const [left, right] = value.args
+  if (value.negated || left.kind === 'Entity' || right.kind === 'Entity') return
+  const m = definition(value.relation.id).meaning
+  if (m === 'requires') return { kind:'implies', left:right, right:left }
+  if (['implies', 'equivalent', 'excludes', 'conjunction', 'disjunction'].includes(m)) return { kind:m, left, right }
+}
+
+// Include every reachable subformula, but never descend into quotations.
+function* components(p: Proposition): Generator<Proposition> {
+  yield p
+  const link = connective(p)
+  if (!link) return
+  yield* components(link.left)
+  yield* components(link.right)
 }
 
 export function key(value: Proposition) {
@@ -18,6 +33,10 @@ export function key(value: Proposition) {
 
 export function evaluate(rows: Entry[], goal: Proposition) {
   const answer = assess(rows.map(r => r.value), goal, rows.some(r => r.prior) ? rows.map(r => r.prior) : undefined)
+  return mapEvidence(rows, answer)
+}
+
+export function mapEvidence(rows: Entry[], answer: Assessment) {
   const id = (i: number) => rows[i].id
   const path = (side: EvidencePath | null) => side && ({
     ...side, steps: side.steps.map(id), supplemental: side.supplemental.map(id), blockers: side.blockers.map(id),
@@ -53,13 +72,21 @@ export class Beliefs {
     if (this.byId.has(id)) return
     const row = { id, value, prior }
     this.byId.set(id, row)
-    const atom = subject(value.kind === 'Implies' ? value.right : value)
-    const target = JSON.stringify(atom)
-    if (value.kind === 'Implies') this.targets.set(target, atom)
-    if (atom.relation.id === '属于类别') this.categories.set(target, atom)
-    const rows = this.index.get(target) ?? []
-    rows.push(row)
-    this.index.set(target, rows)
+    const link = connective(value)
+    const add = (p: Proposition, target: boolean) => {
+      const atom = subject(p)
+      const k = key(atom)
+      if (target) this.targets.set(k, atom)
+      if (definition(atom.relation.id).meaning === 'membership') this.categories.set(k, atom)
+      const rows = this.index.get(k) ?? []
+      if (!rows.includes(row)) rows.push(row)
+      this.index.set(k, rows)
+    }
+    add(value, false)
+    if (link) {
+      for (const p of components(link.right)) add(p, true)
+      if (link.kind !== 'implies') for (const p of components(link.left)) add(p, true)
+    }
   }
 
   // A private belief is a reproducible selection of evidence. Include the
@@ -83,7 +110,6 @@ export class Beliefs {
   expand(query: string) {
     const hints = []
     for (const target of this.categories.values()) {
-      if (target.kind !== 'Apply') continue
       const category = target.args[1]
       if (category?.kind !== 'Entity' || !query.includes(category.id)) continue
       const v = this.verify(target)
@@ -97,8 +123,7 @@ export class Beliefs {
 
   estimates(goal: Proposition) {
     return (this.index.get(key(goal)) ?? []).filter(({value}) => {
-      const p = value.kind === 'Not' ? value.of : value
-      return p.kind === 'Apply' && p.confidence !== undefined
+      return !connective(value) && value.confidence !== undefined
     })
   }
 
@@ -106,14 +131,18 @@ export class Beliefs {
   // A partial proof could conceal a contradiction, so never truncate premises.
   verify(goal: Proposition, omitDirect = false) {
     const first = key(goal)
-    const needed = new Set([first])
+    const needed = new Set([...components(goal)].map(key))
+    const visited = new Set<Entry>()
     const rows: Entry[] = []
     for (const target of needed) {
       for (const row of this.index.get(target) ?? []) {
-        if (omitDirect && target === first && row.value.kind !== 'Implies') continue
+        if (visited.has(row)) continue
+        visited.add(row)
+        const link = connective(row.value)
+        if (omitDirect && key(row.value) === first && !link) continue
         if (rows.length >= 128) return { status: 'incomplete', reliable: false } as const
         rows.push(row)
-        if (row.value.kind === 'Implies') needed.add(key(row.value.left))
+        if (link) for (const p of components(row.value)) needed.add(key(p))
       }
     }
     try {

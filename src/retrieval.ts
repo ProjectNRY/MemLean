@@ -104,9 +104,7 @@ function wikiRank(hints: ReturnType<typeof entityHints>) {
   const scores = new Map(hints.map(h => [h.entity, h.bonus]))
   function visit(arg: Argument): number {
     if (arg.kind === 'Entity') return scores.get(arg.id) ?? 0
-    if (arg.kind === 'Not') return visit(arg.of)
-    if (arg.kind === 'Apply') return Math.max(0, ...arg.args.map(visit))
-    return Math.max(visit(arg.left), visit(arg.right))
+    return Math.max(...arg.args.map(visit))
   }
   return (g: Group) => scores.size ? visit(g.atom) : 0
 }

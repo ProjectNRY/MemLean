@@ -12,44 +12,62 @@ structure Relation where
 
 abbrev Confidence := { score : Rat // 0 ≤ score ∧ score ≤ 1 }
 
--- An argument list may mix entities and propositions in any order.
--- Mutual induction gives structural equality even for nested quotations.
+/- Stored memory has exactly two ordered endpoints. Signs and estimates
+    belong to the whole statement. Relations cannot occupy either endpoint. -/
 mutual
   inductive Proposition where
-    | atom (relation : Relation) (args : Arguments) (confidence : Option Confidence)
-    | neg (p : Proposition)
-    | conj (p q : Proposition)
-    | disj (p q : Proposition)
-    | implies (p q : Proposition)
+    | triple (subject : Term) (predicate : Relation) (object : Term)
+        (confidence : Option Confidence := none) (negative : Bool := false)
     deriving DecidableEq, Hashable
-
-  inductive Arguments where
-    | nil
-    | entity (e : Entity) (rest : Arguments)
-    | proposition (p : Proposition) (rest : Arguments)
+  inductive Term where
+    | entity (e : Entity)
+    | proposition (p : Proposition)
     deriving DecidableEq, Hashable
 end
 
-abbrev Argument := Entity ⊕ Proposition
+namespace Proposition
 
-def Relation.apply (r : Relation) (args : List Argument := [])
-    (confidence : Option Confidence := none) : Proposition :=
-  .atom r (args.foldr (fun arg rest => match arg with
-    | .inl e => .entity e rest
-    | .inr p => .proposition p rest) .nil) confidence
+def flip : Proposition → Proposition
+  | .triple s r o c n => .triple s r o c (!n)
 
-def Proposition.equivalent (p q : Proposition) : Proposition :=
-  .conj (.implies p q) (.implies q p)
+def score : Proposition → Option Confidence
+  | .triple _ _ _ c _ => c
 
-/-- The entire proof calculus. Negation is explicit syntax. Relation arguments
-    are quoted, so no rule can project a premise from a person's attitude. -/
-inductive Derivable (Γ : List Proposition) : Proposition → Prop where
-  | premise {p} : p ∈ Γ → Derivable Γ p
-  | andIntro {p q} : Derivable Γ p → Derivable Γ q → Derivable Γ (.conj p q)
-  | andLeft {p q} : Derivable Γ (.conj p q) → Derivable Γ p
-  | andRight {p q} : Derivable Γ (.conj p q) → Derivable Γ q
-  | orLeft {p q} : Derivable Γ p → Derivable Γ (.disj p q)
-  | orRight {p q} : Derivable Γ q → Derivable Γ (.disj p q)
-  | modusPonens {p q} : Derivable Γ (.implies p q) → Derivable Γ p → Derivable Γ q
+def withScore (p : Proposition) (c : Option Confidence) : Proposition :=
+  match p with
+  | .triple s r o _ n => .triple s r o c n
 
+theorem flip_flip (p : Proposition) : p.flip.flip = p := by
+  cases p
+  simp [flip]
+
+/-- Depth zero leaves the root quoted. Counts are occurrences, so a shared
+    child contributes once per branch, as it does in a partial SQL expansion. -/
+structure Counts where
+  entities : Nat
+  references : Nat
+  relations : Nat
+
+def counts : Nat → Term → Counts
+  | _, .entity _ => ⟨1, 0, 0⟩
+  | 0, .proposition _ => ⟨0, 1, 0⟩
+  | d+1, .proposition (.triple s _ o _ _) =>
+    let a := counts d s
+    let b := counts d o
+    ⟨a.entities + b.entities, a.references + b.references, a.relations + b.relations + 1⟩
+
+theorem invariant (d : Nat) (t : Term) :
+    (counts d t).entities + (counts d t).references = (counts d t).relations + 1 := by
+  induction d generalizing t with
+  | zero => cases t <;> rfl
+  | succ d ih =>
+    match t with
+    | .entity _ => rfl
+    | .proposition (.triple l _ r _ _) =>
+      have hl := ih l
+      have hr := ih r
+      simp only [counts]
+      omega
+
+end Proposition
 end MemLean

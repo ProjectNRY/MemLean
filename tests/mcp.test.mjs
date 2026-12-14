@@ -10,7 +10,7 @@ import { entity, check, not } from '@nyirusu/memlean'
 import { defineRelation } from '@nyirusu/memlean/base'
 
 test('ordered relation signatures and Lean quotation', () => {
-  const rain = defineRelation('下雨', []).apply([])
+  const rain = defineRelation('天气', ['Entity','Entity']).apply([entity('杭州'),entity('下雨')])
   const believes = defineRelation('相信', ['Entity', 'Proposition'])
   const agent = entity('AgentA')
   const attitude = believes.apply([agent, rain], 0.95)
@@ -133,7 +133,7 @@ test('association paths require Lean evidence and survive independently of revie
   await assert.rejects(review([key, '0'.repeat(32)]), /依据/)
   assert.equal((await review([key])).stored, 1)
   assert.equal((await review([key])).stored, 0)
-  const recall = reviewer => call('Recall', { query: '小李的笔记本电脑是谁送的？', reviewer })
+  const recall = reviewer => call('Recall', { query: '小李的笔记本电脑是谁送的？', agent:reviewer })
   assert.equal((await recall('A')).path, undefined)
 
   const relation = { relation: '关联', args: [{ ref: 1 }, { ref: 2 }] }

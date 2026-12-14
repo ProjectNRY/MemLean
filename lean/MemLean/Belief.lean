@@ -1,88 +1,14 @@
 import MemLean.Probability
-import Std.Data.DHashMap
+import MemLean.Search
 
 namespace MemLean.Belief
-open Probability
+open Probability Core.BaseLib
 
-/-- Proofs and runtime search share the same projection. Preserve quotes. -/
-private def literal : Proposition → Proposition
-  | .atom r a _ => .atom r a none
-  | .neg (.atom r a _) => .neg (.atom r a none)
-  | p => p
-
-def logical : Proposition → Proposition
-  | .implies a b => .implies (literal a) (literal b)
-  | p => literal p
-
-private def score : Proposition → Except String (Option Confidence)
-  | .atom _ _ c | .neg (.atom _ _ c) => pure c
-  | _ => throw "expected a signed atom"
-
-private def opposite : Proposition → Proposition
-  | .neg p => p
-  | p => .neg p
-
--- The score on a rule describes P(consequent | antecedent). References in
--- either endpoint do not assert the endpoint independently.
-private def prepare (p : Proposition) : Except String (Proposition × Option Confidence) := do
-  let c ← match p with
-    | .implies a b => do
-      let _ ← score a
-      score b
-    | _ => score p
-  return (logical p, c)
-
-/-- A replay certificate over normalized premises. Only the listed indices
-    are needed for structural support. Every path has distinct signed nodes. -/
-private structure Path (Γ : List Proposition) (p : Proposition) where
-  steps : List Nat
-  nodes : List Proposition
-  simple : nodes.Nodup
-  derive : ∀ Δ : List Proposition,
-    (∀ i ∈ steps, ∀ q, Γ[i]? = some q → q ∈ Δ) → Derivable Δ p
-
-private def source {Γ : List Proposition} {p} {i : Nat} (h : Γ[i]? = some p) : Path Γ p :=
-  ⟨[i], [p], by simp, fun _ keep => .premise (keep i (by simp) p h)⟩
-
-private def extend {Γ : List Proposition} {a b} {i : Nat} (path : Path Γ a)
-    (h : Γ[i]? = some (.implies a b)) (fresh : b ∉ path.nodes) : Path Γ b :=
-  ⟨path.steps ++ [i], b :: path.nodes, List.nodup_cons.mpr ⟨fresh, path.simple⟩,
-    fun Δ keep => .modusPonens (.premise (keep i (by simp) _ h))
-      (path.derive Δ fun j hj => keep j (List.mem_append_left _ hj))⟩
-
-private abbrev Paths (Γ : List Proposition) := Std.DHashMap Proposition (Path Γ)
-
--- Prefer short, reproducible proofs. Never select a claim by maximizing its
--- probability, or count repeating a rule as fresh evidence.
-private def search (Γ : List Proposition) : Paths Γ := Id.run do
-  let mut paths : Paths Γ := ∅
-  let rows := Γ.zipIdx.attach
-  for row in rows do
-    if let .implies .. := row.val.1 then continue
-    paths := paths.insertIfNew row.val.1 (source (List.mem_zipIdx_iff_getElem?.mp row.property))
-  for _ in [:Γ.length] do
-    let mut changed := false
-    for row in rows do
-      match hnode : row.val.1 with
-      | .implies a b =>
-        let some input := paths.get? a | continue
-        if fresh : b ∉ input.nodes then
-          have h := List.mem_zipIdx_iff_getElem?.mp row.property
-          let path := extend input (b := b) (i := row.val.2) (by rw [hnode] at h; exact h) fresh
-          if let some old := paths.get? b then
-            if old.steps.length < path.steps.length ||
-                (old.steps.length == path.steps.length && old.steps ≤ path.steps) then continue
-          paths := paths.insert b path
-          changed := true
-      | _ => continue
-    unless changed do break
-  return paths
-
-private abbrev Rows := Array (Proposition × Option Bounds)
+private abbrev Rows := Array (Formula × Option Bounds)
 
 -- Keep incompatible reports visible. Conflicting estimates cannot be fused
 -- without a model for their origins. No score at all means [0,1].
-private def distribution (rows : Rows) (p : Proposition) : Bounds × List Nat × List Nat := Id.run do
+private def distribution (rows : Rows) (p : Formula) : Bounds × List Nat × List Nat := Id.run do
   let mut values := []
   let mut ids := []
   for ((q, c), i) in rows.zipIdx do
@@ -103,29 +29,54 @@ structure Side where
   blockers : List Nat
   zero : Bool
 
-private def explain {Γ p} (rows : Rows) (paths : Paths Γ) (path : Path Γ p) : Side := Id.run do
+def conflicts (p q : Proposition) : Bool :=
+  let exclusive := fun (x y : Proposition) =>
+    match x, logical y with
+    | .triple (.proposition a) r (.proposition b) _ false, .implies u v =>
+      (define r).meaning == .excludes &&
+        ((logical a == u && logical b == v) || (logical a == v && logical b == u))
+    | _, _ => false
+  exclusive p q || exclusive q p
+
+/-- Exact replay also reports incompatible declarations, even when neither
+    endpoint of an implication has been asserted. -/
+def opposed (premises : List Proposition) (goal : Proposition) : Option Nat :=
+  (premises.zipIdx.find? fun (p, _) => conflicts p goal).map Prod.snd
+
+private def explain {Γ p} (premises : List Proposition) (rows : Rows) (paths : Known Γ)
+    (path : Evidence Γ p) : Side := Id.run do
   let mut blockers := []
   let mut evidence := []
   let mut bounds := unknown
   let mut zero := false
-  for i in path.steps do
+  let steps := path.used.eraseDups
+  for i in steps do
     let some (claim, _) := rows[i]? | continue
-    let (yes, ids, conflicts) := distribution rows claim
+    let (yes, ids, issues) := distribution rows claim
     evidence := evidence ++ ids
-    blockers := blockers ++ conflicts
+    blockers := blockers ++ issues
     zero := zero || yes.hi.val == 0
+    if let some original := premises[i]? then
+      if let some clash := opposed premises original then blockers := clash :: blockers
     match claim with
-    | .implies a b =>
-      let (no, extra, issues) := distribution rows (.implies (opposite a) b)
+    | .implies (.atom a) b =>
+      let (no, extra, issues) := distribution rows (.implies (.atom a.flip) b)
       evidence := evidence ++ extra
       blockers := blockers ++ issues
       bounds := propagate bounds yes no
-    | _ => bounds := yes
+    | .atom _ => bounds := yes
+    | _ => bounds := unknown
   for node in path.nodes do
-    if let some other := paths.get? (opposite node) then
-      blockers := blockers ++ other.steps
-  let extra := evidence.eraseDups.filter fun i => !path.steps.contains i
-  return ⟨path.steps, extra, bounds, blockers.eraseDups, zero⟩
+    if let .atom literal := node then
+      if let some other := paths.get? (.atom literal.flip) then
+        blockers := blockers ++ other.used
+  let extra := evidence.eraseDups.filter fun i => !steps.contains i
+  -- Boolean support alone supplies no independence assumption.
+  if !path.linear then bounds := unknown
+  if steps.length == 1 && path.linear then
+    if let some i := steps.head? then
+      if let some (_, some b) := rows[i]? then bounds := b
+  return ⟨steps, extra, bounds, blockers.eraseDups, zero⟩
 
 structure Result where
   positive : Option Side
@@ -144,14 +95,17 @@ def assess (premises : List Proposition) (goal : Proposition)
   if !priors.isEmpty && priors.length != premises.length then throw "invalid prior count"
   let estimates := priors.toArray
   let rows ← premises.zipIdx.mapM fun (p, i) => do
-    let (q, c) ← prepare p
     let prior := (estimates[i]?).join
-    if prior.isSome && c.isSome then throw "ambiguous prior"
-    pure (q, prior.orElse fun _ => c.map point)
-  let _ ← score goal
-  let target := literal goal
-  let paths := search (rows.map Prod.fst)
-  return ⟨(paths.get? target).map (explain rows.toArray paths),
-          (paths.get? (opposite target)).map (explain rows.toArray paths)⟩
+    if prior.isSome && p.score.isSome then throw "ambiguous prior"
+    pure (logical p, prior.orElse fun _ => p.score.map point)
+  let target := logical goal
+  let opposite := logical goal.flip
+  let paths := search (rows.map Prod.fst) [target, opposite]
+  let positive := (paths.get? target).map (explain premises rows.toArray paths)
+  let negative := (paths.get? opposite).map (explain premises rows.toArray paths)
+  if negative.isNone && positive.isSome then
+    if let some i := opposed premises goal then
+      return ⟨positive, some ⟨[i], [], unknown, [i], false⟩⟩
+  return ⟨positive, negative⟩
 
 end MemLean.Belief

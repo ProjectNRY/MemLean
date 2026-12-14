@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Beliefs, key, type Entry } from './beliefs.js'
+import { Beliefs, connective, key, type Entry } from './beliefs.js'
 import { decideAuthority, incompatible, type Proposition } from './index.js'
 import { digest, type Graph } from './storage.js'
 
@@ -19,7 +19,7 @@ type Read = (id: number) => Entry | undefined
 function topic(p: Proposition) {
   // A direct fact and a rule ending in its opposite can enter the same
   // dispute. The grouping key nominates candidates, only Lean rejects one.
-  return digest(key(p.kind === 'Implies' ? p.right : p))
+  return digest(key(connective(p)?.right ?? p))
 }
 
 export function authorize(graph: Graph, authorization: z.infer<typeof grant>, entry: Entry | undefined) {
@@ -51,7 +51,7 @@ export function ledger(graph: Graph, reviewer: string) {
 // consistent before the change. Incomplete searches cannot authorize a write.
 function checkClosure(beliefs: Beliefs, value: Proposition) {
   const goals = new Map(beliefs.targets)
-  if (value.kind !== 'Implies') goals.set(key(value), value)
+  goals.set(key(value), value)
   const problems = []
   for (const goal of goals.values()) {
     const result = beliefs.verify(goal)
@@ -105,14 +105,34 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
     fixedByTopic.set(k, items)
   }
   const fixedConflict = (candidate: Entry) => {
-    const fixed = fixedByTopic.get(topic(candidate.value))
-    return !!fixed && incompatible(candidate.value, fixed).some(Boolean)
+    const link = connective(candidate.value)
+    const topics = [topic(candidate.value)]
+    if (link) topics.push(digest(key(link.left)))
+    return topics.some(t => {
+      const fixed = fixedByTopic.get(t)
+      return !!fixed && incompatible(candidate.value, fixed).some(Boolean)
+    })
   }
   const groups = new Map<string, Row[]>()
   for (const row of rows) {
     const members = groups.get(row.topic) ?? []
     members.push(row)
     groups.set(row.topic, members)
+  }
+
+  // (B excludes A) can clash with (A implies B) despite being indexed
+  // under A. Join the two review groups only on a Lean-confirmed clash.
+  for (const row of rows) {
+    const value = entry(row.opinion).value
+    const link = connective(value)
+    if (!link) continue
+    const same = groups.get(row.topic)!
+    const reverse = groups.get(digest(key(link.left)))
+    if (!reverse || same === reverse) continue
+    const choices = reverse.map(r => entry(r.opinion).value).filter(v => connective(v))
+    if (!choices.length || !incompatible(value, choices).some(Boolean)) continue
+    same.push(...reverse)
+    for (const r of reverse) groups.set(r.topic, same)
   }
 
   const oldSpills = new Set(rows.filter(r => r.state === 'spilled'))
@@ -123,7 +143,7 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
     }
   }
   // Only resolve spill sets that existed at the start of this round.
-  if (resolve) for (const group of groups.values()) {
+  if (resolve) for (const group of new Set(groups.values())) {
     const spill = group.filter(r => r.state === 'spilled')
     if (spill.some(r => !oldSpills.has(r))) continue
     if (!spill.length) continue
@@ -184,7 +204,7 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
     // If the opposing conclusion was derived, withdraw only a private
     // terminal step for this very target. Retry to detect alternative paths.
     // Do not guess which unrelated upstream fact to retract.
-    const goal = candidate.value.kind === 'Implies' ? candidate.value.right : candidate.value
+    const goal = connective(candidate.value)?.right ?? candidate.value
     while (true) {
       const current = context().fork([candidate])
       const trial = current.verify(goal)
@@ -206,7 +226,7 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
   for (const opinion of requests) {
     if (rows.some(r => r.opinion === opinion)) continue
     const { value } = entry(opinion)
-    if (value.kind === 'Implies') {
+    if (connective(value)) {
       blocked.push({ opinion, reason: 'rule_requires_authorization' })
       continue
     }
@@ -219,10 +239,8 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
       blocked.push({ opinion, reason: 'estimate_conflict' })
       continue
     }
-    const atom = value.kind === 'Not' ? value.of : value
-    if (atom.kind !== 'Apply') throw Error('只可收纳有符号的关系命题')
-    const { confidence: _, ...body } = atom
-    ordinary.push({ opinion, goal: value.kind === 'Not' ? { kind: 'Not', of: body } : body })
+    const { confidence: _, ...goal } = value
+    ordinary.push({ opinion, goal })
   }
   return { beliefs, ordinary, changes, blocked }
 }

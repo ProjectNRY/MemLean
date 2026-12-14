@@ -244,23 +244,3 @@ test('an earlier snapshot cannot revive its own opinions, a changed public premi
     }
   }
 })
-
-test('upgrading an old reading list and library selection never confers authority', async t => {
-  const {path,put,db,consolidate} = setup(t)
-  const id = put({...A,confidence:0.8})
-  consolidate({reading:[id]})
-  db.exec(`DROP TABLE endorsements; DROP TABLE proofs; DROP TABLE library_origin;
-    CREATE TABLE library_members (reviewer TEXT,proposition_id INTEGER);
-    CREATE TABLE adopted (reviewer TEXT,key TEXT,goal_id INTEGER);`)
-  db.prepare('INSERT INTO library_members VALUES (?,?)').run(agent,id)
-  db.prepare('INSERT INTO adopted VALUES (?,?,?)').run(agent,'legacy',1)
-  const fresh = new Memory(path)
-  try {
-    const before = await fresh.recall({agent,query:'白卡',goal:A})
-    assert.equal(before.verification.status,'unknown')
-    assert.equal(before.readingVerification.positive.confidence,0.8)
-    assert.equal(fresh.query({agent,library:true}).records.length,0)
-    assert.equal(fresh.cognize({reviewer,include:[id]}).blocked[0].reason,'unknown')
-    assert.equal(db.prepare('SELECT count(*) AS n FROM library_members').get().n,1)
-  } finally { fresh.close() }
-})

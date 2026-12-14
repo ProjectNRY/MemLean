@@ -10,12 +10,12 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { Memory } from '../dist/memory.js'
 import { and, apply, assess, check, entity, implies, not, relation } from '@nyirusu/memlean'
 
-const fact = (s, c) => apply(relation(s), [], c)
+const fact = (s, c) => apply(relation('状态'), [entity('测试'),entity(s)], c)
 const p = fact('P'), q = fact('Q'), r = fact('R')
-const pq = implies(p, fact('Q', 0.9)), qr = implies(q, fact('R', 0.5))
+const pq = implies(p, q, 0.9), qr = implies(q, r, 0.5)
 
 test('Lean needs an independent source and replays steps in derivation order', () => {
-  const loop = [implies(r, fact('P', 1)), qr, pq, implies(p, p)]
+  const loop = [implies(r, p, 1), qr, pq, implies(p, p)]
   for (const goal of [p, q, r]) {
     assert.equal(assess(loop, goal).status, 'unknown')
     assert.equal(check([implies(q, p), implies(p, q)], goal).status, 'unknown')
@@ -30,10 +30,10 @@ test('Lean needs an independent source and replays steps in derivation order', (
   assert.equal(assess([fact('P', 0), pq], q).reliable, false)
   assert.equal(assess([fact('P', 0.8), pq, fact('Q', 0.5)], q).positive.confidence, 0.5)
   assert.deepEqual(assess([fact('P', 0.125), pq], q).positive.bounds, [0.1125, 0.9875])
-  const ambiguous = assess([fact('P', 0.8), pq, implies(p, fact('Q', 0.6))], q)
+  const ambiguous = assess([fact('P', 0.8), pq, implies(p, q, 0.6)], q)
   assert.equal(ambiguous.positive.confidence, null)
   assert.equal(ambiguous.reliable, false)
-  assert.throws(() => assess([and(p, q)], p), /signed atom/)
+  assert.equal(assess([and(p, q)], p).status, 'supported')
   assert.equal(check([and(p, q)], p).status, 'supported')
 })
 
@@ -104,7 +104,8 @@ test('MCP checks scoped inputs beyond rank, detects cycles and reopens invalidat
   assert.deepEqual(row.args, [A, B])
   assert.equal(row.relation, '蕴含')
   assert.equal(row.confidence, 0.9)
-  await assert.rejects(call('Remember', { ...A, when: { ref: rule } }), /规则/)
+  const nested = await call('Remember', { ...A, when: { ref: rule } })
+  assert.equal((await call('Check', { premises:[nested.id], goal:A })).status,'unknown')
   const a = await record({ ...A, confidence: 0.8 })
   const hypothetical = await recall(C)
   assert.equal(hypothetical.verification.status, 'unknown')
@@ -163,9 +164,7 @@ test('synthetic embedding/decision responses cannot promote a contradicted candi
       res.end(JSON.stringify({ data: body.input.map((_, index) => ({ index, embedding: Array(4096).fill(1) })) }))
     } else {
       decisions++
-      res.end(JSON.stringify({ completion_probabilities: [{ top_probs: [
-        { token: 'A', prob: 0.99 }, { token: 'B', prob: 0.01 },
-      ] }] }))
+      res.end(JSON.stringify({ answers: { memory: { type:'choice', choice:'A', probabilities:{A:0.99,none:0.01} } } }))
     }
   })
   server.listen(0, '127.0.0.1')
@@ -189,7 +188,7 @@ test('synthetic embedding/decision responses cannot promote a contradicted candi
 
 test('Lean computes marginals only when conditional branches determine them', () => {
   const a = fact('P', 0.8)
-  const all = [a, pq, qr, implies(not(p), fact('Q', 0.1)), implies(not(q), fact('R', 0.2))]
+  const all = [a, pq, qr, implies(not(p), q, 0.1), implies(not(q), r, 0.2)]
   const partial = assess([a, pq], q).positive
   assert.equal(partial.confidence, null)
   assert.deepEqual(partial.bounds, [0.72, 0.92])
@@ -200,7 +199,7 @@ test('Lean computes marginals only when conditional branches determine them', ()
   assert.equal(result.positive.confidence, 0.422)
   assert.equal(assess([fact('P', 1), pq], q).positive.confidence, 0.9)
   assert.deepEqual(assess([p, pq, all[3]], q).positive.bounds, [0.1, 0.9])
-  assert.equal(assess([p, pq, implies(not(p), fact('Q', 0.9))], q).positive.confidence, 0.9)
+  assert.equal(assess([p, pq, implies(not(p), q, 0.9)], q).positive.confidence, 0.9)
   const opinion = apply(relation('赞同'), [entity('甲'), fact('P', 1)], 0.35)
   assert.equal(assess([opinion], opinion).positive.confidence, 0.35)
   assert.equal(assess([opinion], p).status, 'unknown')
@@ -255,8 +254,8 @@ test('private beliefs persist by reviewer, replay original axioms, and go stale'
     assert.equal(m.cognize({ reviewer: 'A', adopt: [ref.key] }).adopted, 0)
     m.close()
     m = new Memory(path)
-    assert.equal((await m.recall({ query: '小林可进入北馆吗', reviewer: 'A' })).personal[0].key, ref.key)
-    assert.equal((await m.recall({ query: '小林可进入北馆吗', reviewer: 'B' })).personal, undefined)
+    assert.equal((await m.recall({ query: '小林可进入北馆吗', agent: 'A' })).personal[0].key, ref.key)
+    assert.equal((await m.recall({ query: '小林可进入北馆吗', agent: 'B' })).personal, undefined)
     const { id } = m.remember({ agent, ...C, when: B, confidence: 0.5 })
     const checkSaved = () => m.check({ premises: [ref, ref, id], goal: C, belief: true })
     assert.deepEqual(checkSaved().positive.steps, ['lib:test:card', yes, id])
@@ -313,7 +312,6 @@ test('gateway selects configured models, isolates vector caches and keeps Jev se
   const open = model => connect(t, {
     MEMLEAN_DB: db, MEMLEAN_MODEL_KEY: 'synthetic', MEMLEAN_EMBEDDING_URL: base + '/v1/',
     MEMLEAN_EMBEDDING_MODEL: model, MEMLEAN_DECISION_URL: base, MEMLEAN_DECISION_MODEL: 'jev-1.13',
-    MEMLEAN_DECISION_API: 'decisions',
   })
   const client = await open('text-embedding-3-small')
   await client('Remember', { ...A, confidence: 0.4 })

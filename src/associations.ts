@@ -1,4 +1,4 @@
-import { check, not, type Proposition } from './index.js'
+import { definition, check, not, type Proposition } from './index.js'
 import type { Group } from './memory.js'
 
 type Assertion = { id: number; value: Proposition }
@@ -6,15 +6,14 @@ export type Pair = { ids: [number, number]; reviewer?: string; evidence: number[
 
 // Candidate lookup only. Lean decides whether the exact statement has usable evidence.
 export function isAttitude(predicate: string) {
-  return predicate === '认为' || predicate === '赞同'
+  return ['agrees', 'opposes'].includes(definition(predicate).meaning)
 }
 
 function unpack({ atom }: Group) {
   if (atom.relation.id === '关联') return { relation: atom, reviewer: undefined }
   const [agent, opinion] = atom.args
-  if (!isAttitude(atom.relation.id) || atom.args.length !== 2 || agent.kind !== 'Entity') return
-  const relation = opinion.kind === 'Not' ? opinion.of : opinion
-  if (relation.kind === 'Apply' && relation.relation.id === '关联') return { relation, reviewer: agent.id }
+  if (!isAttitude(atom.relation.id) || agent.kind !== 'Entity') return
+  if (opinion.kind === 'Apply' && opinion.relation.id === '关联') return { relation: opinion, reviewer: agent.id }
 }
 
 export function isAssociation(group: Group) {
