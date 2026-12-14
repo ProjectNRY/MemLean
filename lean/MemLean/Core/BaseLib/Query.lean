@@ -34,6 +34,16 @@ def quantify (op : Quantifier) (xs : List Belief.Result) : Bool × Bool :=
   | .all => (xs.all (·.positive.isSome), xs.any (·.negative.isSome))
   | .some => (xs.any (·.positive.isSome), xs.all (·.negative.isSome))
 
+/-- Combine both evidence directions, including conflicts spanning batches. -/
+def Quantifier.combine (op : Quantifier) (a b : Bool × Bool) : Bool × Bool :=
+  match op with
+  | .all => (a.1 && b.1, a.2 || b.2)
+  | .some => (a.1 || b.1, a.2 && b.2)
+
+theorem quantify_append (op : Quantifier) (xs ys : List Belief.Result) :
+    quantify op (xs ++ ys) = op.combine (quantify op xs) (quantify op ys) := by
+  cases op <;> simp [quantify, Quantifier.combine]
+
 theorem witness (xs : List Belief.Result) :
     (quantify .some xs).1 = true ↔ ∃ r ∈ xs, r.positive.isSome = true := by
   simp [quantify]

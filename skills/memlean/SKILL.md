@@ -113,7 +113,7 @@ entityHints 提供实体名与 Wiki 摘录，供消歧。多个义项仍可能�
 {"premises":[5],"pattern":{"relation":"开发","args":[{"var":"主体"},"iPhone"]},"domain":["苹果公司","苹果（水果）"],"quantifier":"exists"}
 ```
 
-`exists` 返回 supported，改成 `forall` 返回 unknown。对每个 `instances[]` 核对 binding、status、reliable 和依据。全称成立需要每项支持，反驳只需一个反例。存在成立只需一个见证，反驳需要每项都有反证。domain 接受 1 至 32 个实体名或命题引用。量化查询省略 goal，变量只用于查询。不要用一次召回的前几条候选代表全集。
+`exists` 返回 supported，改成 `forall` 返回 unknown。对每个 `instances[]` 核对 binding、status、reliable 和依据。全称成立需要每项支持，反驳只需一个反例。存在成立只需一个见证，反驳需要每项都有反证。domain 接受非空的实体名或命题引用列表，成员数量没有固定上限。直接传入完整论域，工具自动分批核验，按输入顺序返回每项证据。量化查询省略 goal，变量只用于查询。不要用一次召回的前几条候选代表全集。
 
 ## Cognize
 

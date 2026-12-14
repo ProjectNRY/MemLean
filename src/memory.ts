@@ -55,7 +55,7 @@ type QueryPattern = z.infer<typeof pattern>
 export const verify = z.strictObject({
   premises: z.array(z.union([recordId, savedBelief])).max(128),
   goal: target.optional(), pattern: pattern.optional(), quantifier: z.enum(['forall','exists']).optional(),
-  domain: z.array(endpoint).min(1).max(32).optional(), agent: reviewer.optional(), belief: z.boolean().optional(),
+  domain: z.array(endpoint).min(1).optional(), agent: reviewer.optional(), belief: z.boolean().optional(),
 })
 export const recall = z.strictObject({
   goal: target.optional(), query: z.string().trim().min(1).max(400),

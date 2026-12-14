@@ -91,8 +91,32 @@ export function bind(pattern: Pattern, record: Proposition): Argument | null {
 
 export function quantify(premises: Proposition[], priors: (Prior | undefined)[], pattern: Pattern,
   quantifier: 'forall' | 'exists', domain: Argument[]) {
-  return invoke<{status: Answer['status']; instances: Assessment[]}>(
-    encode({ premises, priors, pattern, quantifier, domain }))
+  type Batch = { status: Answer['status']; instances: Assessment[] }
+  const instances: Assessment[] = []
+  const batchStatuses: Answer['status'][] = []
+
+  // The wire budget counts expanded subtrees, so split by actual encoded
+  // size. Never drop an item, split the premises, or retry a failed proof.
+  function visit(terms: Argument[]): void {
+    let input: string
+    try {
+      input = encode({ premises, priors, pattern, quantifier, domain: terms })
+    } catch (error) {
+      if (!(error instanceof RequestTooLarge) || terms.length < 2) throw error
+      const mid = Math.floor(terms.length / 2)
+      visit(terms.slice(0, mid))
+      visit(terms.slice(mid))
+      return
+    }
+    const batch = invoke<Batch>(input)
+    batchStatuses.push(batch.status)
+    instances.push(...batch.instances)
+  }
+
+  visit(domain)
+  const status = batchStatuses.length === 1 ? batchStatuses[0]
+    : invoke<Answer['status']>(encode({ quantifier, batchStatuses }))
+  return { status, instances }
 }
 
 export interface Answer {
@@ -116,6 +140,8 @@ function loadCheck(): NativeCheck {
   return library.func('size_t memlean_check(const char *input, uint8_t *output, size_t capacity)')
 }
 
+class RequestTooLarge extends RangeError {}
+
 // The wire format is a tree. Count repeated subexpressions as they are
 // serialized, before they can grow into an unbounded string or native stack.
 function encode(request: object): string {
@@ -123,7 +149,7 @@ function encode(request: object): string {
   let remaining = 8192
   return JSON.stringify(request, function (_, value: unknown) {
     if (typeof value === 'object' && value !== null) {
-      if (--remaining < 0) throw new RangeError('MemLean request exceeds 8192 objects and arrays')
+      if (--remaining < 0) throw new RequestTooLarge('MemLean request exceeds 8192 objects and arrays')
       const depth = (depths.get(this) ?? 0) + 1
       // Each Apply can add an args array. Allow the request, premises and final entity.
       if (depth > 2 * 64 + 3) throw new RangeError('MemLean request is nested too deeply')

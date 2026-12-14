@@ -23,7 +23,7 @@ export function createMemLean(path?: string) {
     recall, input => memory.recall(input))
   register('Query', '按 id、外层 entity 或 relation 查命题。pattern 如 {"relation":"消歧义","args":["苹果",{"var":"义项"}]}，取 records[].binding。主语和宾语都用变量时重复同一个变量名表示相等。entity 同时返回 entityInfo 和完整 Wiki。references 反查直接引用该本地命题编号的记录。用 references 和 relation 发生在 查事件，再按事件 entity 汇集记录。depth=0 返回直接引用，默认 6。counts 给出 E、P、R 出现次数。按 nextAfterId 翻页。library:true 查询公共前提和 agent 对应的私人库。',
     query, input => memory.query(input))
-  register('Check', '仅在显式 premises 下校验 goal。也可省略 goal，传 pattern（用 {"var":"x"} 标记一个未知项）、quantifier（forall 或 exists）和 domain（1 到 32 个实体名或 ref），逐项核验。未提供 agent 时检查假设，belief:true 可推演。提供 agent 时只解包该主体的直接判断及其已选前提。用 {reviewer,key} 和 belief:true 可回放私人信念。禁止混用多个主体。',
+  register('Check', '仅在显式 premises 下校验 goal。也可省略 goal，传 pattern（用 {"var":"x"} 标记一个未知项）、quantifier（forall 或 exists）和 domain（非空的实体名或 ref 列表，自动分批），逐项核验。未提供 agent 时检查假设，belief:true 可推演。提供 agent 时只解包该主体的直接判断及其已选前提。用 {reviewer,key} 和 belief:true 可回放私人信念。禁止混用多个主体。',
     verify, input => memory.check(input))
   register('Cognize', '按 reviewer 整理。reading 只设置假设阅读集合。include 提交本主体的认为、赞同或反对编号，需要已有证明或宿主授权。adopt 主动赞同并收纳已证明的 belief 任务 key。查看 blocked、pending、returned，下一轮 resolve:true 复审外溢。completed 只记进度。exportLibrary:true 重建私人 Lean 模块。',
     cognize, input => memory.cognize(input))

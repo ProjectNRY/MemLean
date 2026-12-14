@@ -80,12 +80,28 @@ private def sideJson : Option Belief.Side → Json
       ("bounds", toJson [decimal side.bounds.lo.val, decimal side.bounds.hi.val]),
       ("blockers", toJson side.blockers), ("zero", toJson side.zero)]
 
+private def statusName : Bool × Bool → String
+  | (true, true) => "conflict"
+  | (true, false) => "supported"
+  | (false, true) => "refuted"
+  | (false, false) => "unknown"
+
 private def status {α β} (positive : Option α) (negative : Option β) : String :=
-  match positive, negative with
-  | some _, some _ => "conflict"
-  | some _, none => "supported"
-  | none, some _ => "refuted"
-  | none, none => "unknown"
+  statusName (positive.isSome, negative.isSome)
+
+private def parseStatus (j : Json) : Except String (Bool × Bool) := do
+  match ← j.getStr? with
+  | "conflict" => return (true, true)
+  | "supported" => return (true, false)
+  | "refuted" => return (false, true)
+  | "unknown" => return (false, false)
+  | _ => throw "unknown batch status"
+
+private def parseQuantifier (j : Json) : Except String Quantifier := do
+  match ← j.getStr? with
+  | "forall" => return .all
+  | "exists" => return .some
+  | _ => throw "unknown quantifier"
 
 private def prior (j : Json) : Except String (Option Probability.Bounds) := do
   if j == .null then return none
@@ -124,27 +140,29 @@ private def run (input : String) : Except String Json := do
     let p ← parseProposition 64 (← j.getObjVal? "opinion")
     let some (content, c) := Scope.readOne agent p | return .null
     return PrivateLib.encode (← Scope.estimate content c)
+  if let .ok batches := j.getObjVal? "batchStatuses" then
+    fields j ["quantifier", "batchStatuses"]
+    let op ← parseQuantifier (← j.getObjVal? "quantifier")
+    let first :: rest ← (← batches.getArr?).toList.mapM parseStatus | throw "missing batches"
+    return toJson (statusName (rest.foldl op.combine first))
   fields j ["premises", "goal", "belief", "priors", "quantifier", "domain", "pattern", "recipe"]
   let premises ← (← (← j.getObjVal? "premises").getArr?).toList.mapM (parseProposition 64)
   if let .ok op := j.getObjVal? "quantifier" then
     let q ← pattern (← j.getObjVal? "pattern")
-    let op ← match ← op.getStr? with
-      | "forall" => pure Quantifier.all
-      | "exists" => pure Quantifier.some
-      | _ => throw "unknown quantifier"
+    let op ← parseQuantifier op
     let domain ← (← (← j.getObjVal? "domain").getArr?).toList.mapM parseTerm
-    if domain.isEmpty || domain.length > 32 then throw "expected 1 to 32 terms"
+    if domain.isEmpty then throw "expected a nonempty domain"
     let priors ← (← (← j.getObjVal? "priors").getArr?).toList.mapM prior
     let results ← domain.mapM fun t => do
       let .triple l r o _ _ := q.fill t
       unless (define r).accepts l o do throw ("invalid domain for " ++ r.id)
       if proofSize (q.fill t) > 2048 then throw "logical expansion exceeds budget"
       Belief.assess premises (q.fill t) priors
-    let (yes, no) := quantify op results
+    let summary := quantify op results
     let rows := results.map fun v => Json.mkObj [
       ("status", toJson (status v.positive v.negative)), ("reliable", toJson v.reliable),
       ("positive", sideJson v.positive), ("negative", sideJson v.negative)]
-    return Json.mkObj [("status", toJson (status (if yes then some () else none) (if no then some () else none))),
+    return Json.mkObj [("status", toJson (statusName summary)),
       ("instances", toJson rows)]
   let goal ← parseProposition 64 (← j.getObjVal? "goal")
   if (j.getObjVal? "recipe").isOk then
