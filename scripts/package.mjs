@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readdirSync } from 'node:fs'
 import metadata from '../package.json' with { type: 'json' }
+import { runtimeFiles } from './lean-runtime.mjs'
 
 const { version } = metadata
 if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== 'v' + version) {
@@ -28,6 +29,6 @@ execFileSync('tar', [
   'skills/memlean/SKILL.md', 'knowledge/example.json', 'knowledge/Public_Devices.lean', 'knowledge/Private_fb945ea3ebee37c8f111156d.lean',
   'lean-toolchain', 'native/memlean.h',
   ...leanModules, 'dist/LEAN-LICENSE', 'dist/LEAN-LICENSES', 'dist/memlean.' + ext, ...modules,
-  ...(process.platform === 'linux' ? ['dist/libleanshared.so'] : []),
+  ...runtimeFiles.map(file => 'dist/' + file),
 ], { stdio: 'inherit' })
 console.log('release/' + name)

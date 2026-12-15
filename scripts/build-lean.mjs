@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
+import { runtimeFiles } from './lean-runtime.mjs'
 
 const version = readFileSync('lean-toolchain', 'utf8').trim().split(':v').at(-1)
 const platform = process.platform === 'win32' ? 'windows' : process.platform
@@ -18,11 +19,11 @@ function run(args, capture = false) {
   return build.stdout?.trim()
 }
 
-// Lean 4.36 selects its shared runtime on the literal "-shared". Linux's static
-// leanrt uses local-exec TLS, so ship libleanshared.so beside memlean.so.
-// Windows and macOS can link the runtime directly with Clang's other spellings.
+// Lean 4.36 selects its shared runtime on the literal "-shared". With "--shared"
+// the static Windows runtime crashes Node 24 inside koffi.load(). On Linux the
+// static runtime uses local-exec TLS.
 const target = {
-  win32: { ext: 'dll', flags: ['--shared', '-s'] },
+  win32: { ext: 'dll', flags: ['-shared', '-s'] },
   linux: { ext: 'so', flags: ['-shared', '-fPIC', '-Wl,-z,defs,--exclude-libs,ALL,-rpath,$ORIGIN',
     '-lleanshared', '-s'] },
   darwin: { ext: 'dylib', flags: ['-dynamiclib', '-Wl,-install_name,@rpath/memlean.dylib',
@@ -42,13 +43,14 @@ const output = process.platform === 'linux' ? library + '.' + process.pid : libr
 run(['env', 'leanc', '-O2', '-DNDEBUG', 'native/memlean.c', archive,
   ...target.flags, '-o', output])
 const root = run(['env', 'lean', '--print-prefix'], true)
-if (process.platform === 'linux') {
-  const runtime = 'dist/libleanshared.so'
+const runtimeDir = process.platform === 'win32' ? 'bin' : 'lib/lean'
+for (const name of runtimeFiles) {
+  const runtime = 'dist/' + name
   const staged = runtime + '.' + process.pid
-  copyFileSync(resolve(root, 'lib/lean/libleanshared.so'), staged)
+  copyFileSync(resolve(root, runtimeDir, name), staged)
   renameSync(staged, runtime)
-  renameSync(output, library)
 }
+if (output !== library) renameSync(output, library)
 for (const name of ['LICENSE', 'LICENSES']) {
   copyFileSync(resolve(root, name), 'dist/LEAN-' + name)
 }
