@@ -1,3 +1,2 @@
-import MemLean.Core
-import MemLean.Search
-import MemLean.Association
+import MemLean.Core.BaseLib
+import MemLean.PrivateLib

@@ -15,12 +15,19 @@ const modules = readdirSync('src').filter(file => file.endsWith('.ts')).flatMap(
   return [base + '.js', base + '.d.ts']
 })
 
+const leanDir = '.lake/build/lib/lean'
+const leanModules = readdirSync('lean', { recursive:true })
+  .filter(file => file.endsWith('.lean')).map(file => leanDir + '/' + file.slice(0,-5) + '.olean')
+
 mkdirSync('release', { recursive: true })
 execFileSync('tar', [
   '-czf', 'release/' + name,
-  'README.md', 'package.json', 'package-lock.json', '.env.example', 'mcp.example.json',
-  'skills/memlean/SKILL.md', 'lean-toolchain', 'native/memlean.h',
-  'dist/LEAN-LICENSE', 'dist/LEAN-LICENSES', 'dist/memlean.' + ext, ...modules,
+  'README.md', 'DESIGN.md', 'paper/MemLean_zh.pdf', 'paper/MemLean_en.pdf', 'paper/Example.json', 'paper/Example.sql',
+  'lean/MemLean.lean', 'lean/MemLean', 'examples/iterate.mjs',
+  'package.json', 'package-lock.json', '.env.example', 'mcp.example.json',
+  'skills/memlean/SKILL.md', 'knowledge/example.json', 'knowledge/Public_Devices.lean', 'knowledge/Private_fb945ea3ebee37c8f111156d.lean',
+  'lean-toolchain', 'native/memlean.h',
+  ...leanModules, 'dist/LEAN-LICENSE', 'dist/LEAN-LICENSES', 'dist/memlean.' + ext, ...modules,
   ...(process.platform === 'linux' ? ['dist/libleanshared.so'] : []),
 ], { stdio: 'inherit' })
 console.log('release/' + name)

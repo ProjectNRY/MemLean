@@ -1,12 +1,13 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
 const version = readFileSync('lean-toolchain', 'utf8').trim().split(':v').at(-1)
-const local = ['.temp/.toolchain', '.toolchain']
-  .map(dir => resolve(dir, `lean-${version}-windows`, 'bin', 'lake.exe'))
-  .find(path => existsSync(path))
-const lake = process.platform === 'win32' ? (local ?? 'lake') : 'lake'
+const platform = process.platform === 'win32' ? 'windows' : process.platform
+const arch = process.arch === 'arm64' ? '_aarch64' : ''
+const lake = ['.temp/.toolchain', '.toolchain']
+  .map(dir => resolve(dir, `lean-${version}-${platform}${arch}`, 'bin', platform === 'windows' ? 'lake.exe' : 'lake'))
+  .find(path => existsSync(path)) ?? 'lake'
 
 function run(args, capture = false) {
   const build = spawnSync(lake, args, {
@@ -34,11 +35,19 @@ run(['build', 'MemLean:static'])
 const prefix = process.platform === 'win32' ? '' : 'lib'
 const archive = resolve('.lake/build/lib', prefix + 'memlean_MemLean.a')
 mkdirSync('dist', { recursive: true })
+// Do not truncate a shared object while a long-running MCP process has it
+// mapped. Build next to the destination, then publish by rename on Linux.
+const library = 'dist/memlean.' + target.ext
+const output = process.platform === 'linux' ? library + '.' + process.pid : library
 run(['env', 'leanc', '-O2', '-DNDEBUG', 'native/memlean.c', archive,
-  ...target.flags, '-o', 'dist/memlean.' + target.ext])
+  ...target.flags, '-o', output])
 const root = run(['env', 'lean', '--print-prefix'], true)
 if (process.platform === 'linux') {
-  copyFileSync(resolve(root, 'lib/lean/libleanshared.so'), 'dist/libleanshared.so')
+  const runtime = 'dist/libleanshared.so'
+  const staged = runtime + '.' + process.pid
+  copyFileSync(resolve(root, 'lib/lean/libleanshared.so'), staged)
+  renameSync(staged, runtime)
+  renameSync(output, library)
 }
 for (const name of ['LICENSE', 'LICENSES']) {
   copyFileSync(resolve(root, name), 'dist/LEAN-' + name)

@@ -1,16 +1,19 @@
-import { check, not, type Proposition } from './index.js'
-import type { Group } from './memory.js'
+import { definition, check, not, type Proposition } from './index.js'
+import type { Group } from './catalog.js'
 
 type Assertion = { id: number; value: Proposition }
-type Pair = { ids: [number, number]; reviewer?: string; evidence: number[] }
+export type Pair = { ids: [number, number]; reviewer?: string; evidence: number[] }
 
 // Candidate lookup only. Lean decides whether the exact statement has usable evidence.
+export function isAttitude(predicate: string) {
+  return ['agrees', 'opposes'].includes(definition(predicate).meaning)
+}
+
 function unpack({ atom }: Group) {
   if (atom.relation.id === '关联') return { relation: atom, reviewer: undefined }
   const [agent, opinion] = atom.args
-  if (atom.relation.id !== '认为' || atom.args.length !== 2 || agent.kind !== 'Entity') return
-  const relation = opinion.kind === 'Not' ? opinion.of : opinion
-  if (relation.kind === 'Apply' && relation.relation.id === '关联') return { relation, reviewer: agent.id }
+  if (!isAttitude(atom.relation.id) || agent.kind !== 'Entity') return
+  if (opinion.kind === 'Apply' && opinion.relation.id === '关联') return { relation: opinion, reviewer: agent.id }
 }
 
 export function isAssociation(group: Group) {
@@ -24,7 +27,7 @@ function assertions(g: Group): Assertion[] {
   })
 }
 
-export function associations(groups: Group[], reviewer?: string) {
+export function associations(groups: Group[], reviewer?: string, reading = new Set<number>()) {
   const index = new Map<string, { id: number; group: number }>()
   for (const g of groups) {
     for (const row of assertions(g)) index.set(JSON.stringify(row.value), { id: row.id, group: g.id })
@@ -32,7 +35,7 @@ export function associations(groups: Group[], reviewer?: string) {
   const scopes = new Map<string, { pair: Pair; rows: Assertion[]; key: string }>()
   for (const g of groups) {
     const entry = unpack(g)
-    if (!entry || (entry.reviewer !== undefined && entry.reviewer !== reviewer)) continue
+    if (!entry || !reviewer || entry.reviewer !== reviewer) continue
     const [left, right] = entry.relation.args.map(arg => index.get(JSON.stringify(arg)))
     if (!left || !right || left.group === right.group) continue
     const ids: [number, number] = [left.id, right.id]
@@ -40,7 +43,7 @@ export function associations(groups: Group[], reviewer?: string) {
     const key = [left.group, right.group].sort((a, b) => a - b).join(',')
     const pair = { ids, reviewer: entry.reviewer, evidence: [] }
     const pending = scopes.get(scope) ?? { pair, rows: [] as Assertion[], key }
-    pending.rows.push(...assertions(g))
+    pending.rows.push(...assertions(g).filter(r => reading.has(r.id)))
     scopes.set(scope, pending)
   }
   const active = new Map<string, Pair>()

@@ -1,0 +1,9 @@
+{"model":"bmb/deepseek-v4.1-flash","embedding":"text-embedding-3-small","decision":"jev-latest"}
+{"question":"果园种植的苹果代号是什么","hit":true,"hint":"苹果甲","text":"红桥","correct":true}
+{"question":"生产移动设备的苹果代号是什么","hit":true,"hint":"苹果乙","text":"蓝桥","correct":true}
+{"goal":{"ref":2},"status":"supported","confidence":0.8,"text":"supported","correct":true}
+{"goal":{"ref":6},"status":"unknown","text":"unknown","correct":true}
+{"goal":{"ref":1},"status":"unknown","text":"unknown","correct":true}
+{"goal":{"relation":"属于类别","args":["MacBook","苹果笔记本"]},"status":"unknown","text":"unknown","correct":true}
+{"inputs":[{"relation":"发生在","references":1,"limit":32},{"entity":"E0"},{"entity":"E1"}],"text":"[5000,4200]","correct":true}
+{"passed":7,"cases":7,"degraded":0}

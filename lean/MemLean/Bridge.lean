@@ -4,6 +4,7 @@ import Lean.Data.Json
 open Lean
 
 namespace MemLean.Bridge
+open Core.BaseLib
 
 private def fields (j : Json) (allowed : List String) : Except String Unit := do
   for key in (← j.getObj?).keys do
@@ -29,49 +30,212 @@ private def score (j : Json) : Except String Confidence := do
 private def parseProposition : Nat → Json → Except String Proposition
   | 0, _ => .error "proposition nesting exceeds 64"
   | depth + 1, j => do
-    let tag ← kind j
-    match tag with
-    | "Apply" =>
-      fields j ["kind", "relation", "args", "confidence"]
-      let r : Relation := ⟨← identifier (← j.getObjVal? "relation") "Relation"⟩
-      let args : List Argument ← (← (← j.getObjVal? "args").getArr?).toList.mapM fun arg => do
-        if (← kind arg) == "Entity" then
-          return .inl ⟨← identifier arg "Entity"⟩
-        return .inr (← parseProposition depth arg)
-      let confidence ← ((j.getObjVal? "confidence").toOption).mapM score
-      if r.id == "关联" then
-        match args with
-        | [.inr p, .inr q] => return Lib.association p q confidence
-        | _ => throw "关联 requires (Proposition, Proposition)"
-      return r.apply args confidence
-    | "Not" =>
-      fields j ["kind", "of"]
-      return .neg (← parseProposition depth (← j.getObjVal? "of"))
-    | "And" | "Or" | "Implies" =>
-      fields j ["kind", "left", "right"]
-      let p ← parseProposition depth (← j.getObjVal? "left")
-      let q ← parseProposition depth (← j.getObjVal? "right")
-      return if tag == "And" then .conj p q else if tag == "Or" then .disj p q else .implies p q
-    | _ => throw s!"unknown proposition kind: {tag}"
+    fields j ["kind", "relation", "args", "confidence", "negated"]
+    unless (← kind j) == "Apply" do throw "expected binary triple"
+    let r : Relation := ⟨← identifier (← j.getObjVal? "relation") "Relation"⟩
+    let #[a,b] ← (← j.getObjVal? "args").getArr? | throw "expected exactly two endpoints"
+    let endpoint := fun t => do
+      if (← kind t) == "Entity" then
+        return Term.entity ⟨← identifier t "Entity"⟩
+      return Term.proposition (← parseProposition depth t)
+    let l ← endpoint a
+    let o ← endpoint b
+    unless (define r).accepts l o do throw ("invalid endpoints for " ++ r.id)
+    let c ← ((j.getObjVal? "confidence").toOption).mapM score
+    let n ← (← j.getObjVal? "negated").getBool?
+    let p := Proposition.triple l r o c n
+    if proofSize p > 2048 then throw "logical expansion exceeds budget"
+    return p
+
+private def parseTerm (t : Json) : Except String Term := do
+  if (← kind t) == "Entity" then return .entity ⟨← identifier t "Entity"⟩
+  return .proposition (← parseProposition 64 t)
+
+private def pattern (j : Json) : Except String Pattern := do
+  fields j ["relation", "args", "negated"]
+  let #[a,b] ← (← j.getObjVal? "args").getArr? | throw "expected exactly two endpoints"
+  if a != .null && b != .null then throw "missing query variable"
+  let slot := fun t => if t == Json.null then pure none else some <$> parseTerm t
+  return ⟨← slot a, ⟨← (← j.getObjVal? "relation").getStr?⟩, ← slot b, ← (← j.getObjVal? "negated").getBool?⟩
+
+private def slotName : Slot → String
+  | .entity => "Entity"
+  | .proposition => "Proposition"
+  | .either => "Either"
 
 private def indices {Γ p} (ev : Option (Evidence Γ p)) : Json :=
-  toJson (ev.map fun e => e.used.toList.mergeSort)
+  toJson (ev.map fun e => e.used.eraseDups.mergeSort)
+
+-- All factors are finite decimals. The denominator divides 10^log2(den)
+-- since its only possible prime factors are 2 and 5.
+private def decimal (r : Rat) : Json :=
+  let e := r.den.log2
+  .num ⟨r.num * ((10 ^ e : Nat) / r.den), e⟩
+
+private def sideJson : Option Belief.Side → Json
+  | none => .null
+  | some side => Json.mkObj [
+      ("steps", toJson side.steps), ("supplemental", toJson side.supplemental),
+      ("confidence", toJson (side.bounds.value?.map decimal)),
+      ("bounds", toJson [decimal side.bounds.lo.val, decimal side.bounds.hi.val]),
+      ("blockers", toJson side.blockers), ("zero", toJson side.zero)]
+
+private def statusName : Bool × Bool → String
+  | (true, true) => "conflict"
+  | (true, false) => "supported"
+  | (false, true) => "refuted"
+  | (false, false) => "unknown"
+
+private def status {α β} (positive : Option α) (negative : Option β) : String :=
+  statusName (positive.isSome, negative.isSome)
+
+private def duplicateFields (ids : List Nat) : List (String × Json) :=
+  if ids.isEmpty then [] else [("duplicates", toJson ids)]
+
+private instance : ToJson Belief.Comparison where
+  toJson
+    | .compatible => "compatible"
+    | .duplicate => "duplicate"
+    | .opposite => "opposite"
+    | .probabilityConflict => "probability_conflict"
+    | .conflict => "conflict"
+
+private def assessmentFields (v : Belief.Result) : List (String × Json) :=
+  [("status", toJson (status v.positive v.negative)), ("reliable", toJson v.reliable),
+   ("positive", sideJson v.positive), ("negative", sideJson v.negative)] ++ duplicateFields v.duplicates
+
+private def parseStatus (j : Json) : Except String (Bool × Bool) := do
+  match ← j.getStr? with
+  | "conflict" => return (true, true)
+  | "supported" => return (true, false)
+  | "refuted" => return (false, true)
+  | "unknown" => return (false, false)
+  | _ => throw "unknown batch status"
+
+private def parseQuantifier (j : Json) : Except String Quantifier := do
+  match ← j.getStr? with
+  | "forall" => return .all
+  | "exists" => return .some
+  | _ => throw "unknown quantifier"
+
+private def prior (j : Json) : Except String (Option Probability.Bounds) := do
+  if j == .null then return none
+  let #[lo, hi] ← j.getArr? | throw "expected a probability interval"
+  let lo ← score (← Json.parse (← lo.getStr?))
+  let hi ← score (← Json.parse (← hi.getStr?))
+  if lo.val > hi.val then throw "inverted probability interval"
+  return some ⟨lo, hi⟩
 
 private def run (input : String) : Except String Json := do
   let j ← Json.parse input
-  fields j ["premises", "goal"]
+  if let .ok id := j.getObjVal? "definition" then
+    fields j ["definition"]
+    let d := define ⟨← id.getStr?⟩
+    return Json.mkObj [("subject", toJson (slotName d.subject)), ("object", toJson (slotName d.object)),
+      ("meaning", toJson ((reprStr d.meaning).splitOn ".").getLast!)]
+  if let .ok q := j.getObjVal? "match" then
+    fields j ["match", "record"]
+    let query ← pattern q
+    let p ← parseProposition 64 (← j.getObjVal? "record")
+    return toJson ((query.bind p).map PrivateLib.term)
+  if let .ok xs := j.getObjVal? "authorities" then
+    fields j ["authorities"]
+    let rows ← (← xs.getArr?).toList.mapM fun x => do
+      return Core.BaseLib.Authority.mk (← (← x.getObjVal? "issuer").getStr?)
+        (← (← x.getObjVal? "priority").getNat?) (← (← x.getObjVal? "time").getNat?)
+    return toJson (Core.BaseLib.winner rows)
+  if let .ok r := j.getObjVal? "oppositeScores" then
+    fields j ["oppositeScores", "score", "others"]
+    let relation : Relation := ⟨← r.getStr?⟩
+    let optionalScore := fun x => if x == Json.null then pure none else some <$> score x
+    let p ← optionalScore (← j.getObjVal? "score")
+    let others ← (← (← j.getObjVal? "others").getArr?).mapM optionalScore
+    return toJson (others.map (Belief.oppositeScores relation p))
+  if let .ok p := j.getObjVal? "compare" then
+    fields j ["compare", "others", "details", "priors"]
+    let a ← parseProposition 64 p
+    let others ← (← (← j.getObjVal? "others").getArr?).mapM (parseProposition 64)
+    let others ← if let .ok xs := j.getObjVal? "priors" then do
+        let estimates ← (← xs.getArr?).mapM prior
+        if estimates.size != others.size then throw "invalid prior count"
+        others.zipWithM (fun q b => do
+          if let some range := b then
+            if q.score.isSome then throw "ambiguous prior"
+            if range.value?.isSome then return q.withScore (some range.lo)
+          return q) estimates
+      else pure others
+    if (j.getObjVal? "details").isOk then return toJson (others.map (compareInputs a))
+    return toJson (others.map (Core.BaseLib.incompatible a))
+  if let .ok a := j.getObjVal? "agent" then
+    fields j ["agent", "opinion"]
+    let agent : Entity := ⟨← a.getStr?⟩
+    let p ← parseProposition 64 (← j.getObjVal? "opinion")
+    let some (content, c) := Scope.readOne agent p | return .null
+    return PrivateLib.encode (← Scope.estimate content c)
+  if let .ok batches := j.getObjVal? "batchStatuses" then
+    fields j ["quantifier", "batchStatuses"]
+    let op ← parseQuantifier (← j.getObjVal? "quantifier")
+    let first :: rest ← (← batches.getArr?).toList.mapM parseStatus | throw "missing batches"
+    return toJson (statusName (rest.foldl op.combine first))
+  fields j ["premises", "goal", "belief", "priors", "quantifier", "domain", "pattern", "recipe"]
   let premises ← (← (← j.getObjVal? "premises").getArr?).toList.mapM (parseProposition 64)
+  if let .ok op := j.getObjVal? "quantifier" then
+    let q ← pattern (← j.getObjVal? "pattern")
+    let op ← parseQuantifier op
+    let domain ← (← (← j.getObjVal? "domain").getArr?).toList.mapM parseTerm
+    if domain.isEmpty then throw "expected a nonempty domain"
+    let priors ← (← (← j.getObjVal? "priors").getArr?).toList.mapM prior
+    let results ← domain.mapM fun t => do
+      let .triple l r o _ _ := q.fill t
+      unless (define r).accepts l o do throw ("invalid domain for " ++ r.id)
+      if proofSize (q.fill t) > 2048 then throw "logical expansion exceeds budget"
+      Belief.assess premises (q.fill t) priors
+    let summary := quantify op results
+    let rows := results.map fun v => Json.mkObj (assessmentFields v)
+    return Json.mkObj [("status", toJson (statusName summary)),
+      ("instances", toJson rows)]
   let goal ← parseProposition 64 (← j.getObjVal? "goal")
-  let result := check premises goal
-  let status := match result.positive, result.negative with
-    | some _, some _ => "conflict"
-    | some _, none => "supported"
-    | none, some _ => "refuted"
-    | none, none => "unknown"
-  let fields := [("status", status), ("positive", indices result.positive),
-    ("negative", indices result.negative)]
-  if let some ev := Lib.retrievalEvidence? result then
-    return Json.mkObj (("association", indices (some ev)) :: fields)
+  if (j.getObjVal? "recipe").isOk then
+    let result := search (premises.map logical) [logical goal]
+    let some proof := result.get? (logical goal) | throw "missing derivation"
+    if proof.length > 4096 then throw "proof exceeds export budget"
+    return toJson proof.recipe.render
+  if let some flag := (j.getObjVal? "belief").toOption then
+    if ← flag.getBool? then
+      let bounds ← match j.getObjVal? "priors" with
+        | .ok a => do (← a.getArr?).toList.mapM prior
+        | .error _ => pure []
+      let result ← Belief.assess premises goal bounds
+      let fields := (if Core.BaseLib.estimateConflict goal result then
+        [("estimateConflict", toJson true)] else []) ++ assessmentFields result
+      if let some (item, category) := Core.BaseLib.membership? goal result then
+        let membership := Json.mkObj [("item", item.id), ("category", category.id)]
+        return Json.mkObj (("membership", membership) :: fields)
+      return Json.mkObj fields
+  let target := interpret false goal
+  let contrary := interpret false goal.flip
+  let paths := search (premises.map (interpret false)) [target, contrary]
+  let pos := paths.get? target
+  let neg := paths.get? contrary
+  let clash := Belief.opposed premises goal
+  -- Exact mode still requires an exact positive proof. Its opposite may
+  -- carry a different score, so do not search only for the same number.
+  let mut duplicates := []
+  let mut negative := if neg.isSome then indices neg else toJson (clash.map fun i => [i])
+  if pos.isSome && goal.score.isSome then
+    let mut conflicting := []
+    for (p, i) in premises.zipIdx do
+      match Belief.compareOpposite goal p with
+      | some .duplicate => duplicates := i :: duplicates
+      | some .probabilityConflict | some .opposite => conflicting := i :: conflicting
+      | _ => pure ()
+    if !conflicting.isEmpty then negative := toJson conflicting.reverse
+    else if let some path := neg then
+      if path.used.all (duplicates.contains ·) then negative := .null
+  let fields := [("status", toJson (status pos (if negative == .null then none else some ()))),
+    ("positive", indices pos), ("negative", negative)] ++ duplicateFields duplicates.reverse
+  if pos.isSome && negative == .null && promotable premises goal then
+    return Json.mkObj (("association", indices pos) :: fields)
   return Json.mkObj fields
 
 @[export memlean_check_json]

@@ -1,0 +1,24 @@
+{"model":"bmb/deepseek-v4.1-flash","claims":31,"embedding":"text-embedding-3-small","decision":"jev-latest"}
+{"question":"小林喜欢什么水果？","rank":1,"text":"柑橘","correct":true,"recommended":[5]}
+{"question":"陈雨在哪座城市工作？","rank":1,"text":"宁波","correct":true,"recommended":[6]}
+{"question":"阿宁养了什么宠物？","rank":1,"text":"鹦鹉","correct":true,"recommended":[7]}
+{"question":"小林的 MacBook 是谁赠送的？","rank":2,"text":"朋友","correct":true,"recommended":[8]}
+{"question":"夏季书展位于哪个厅？","rank":1,"text":"东厅","correct":true,"recommended":[9]}
+{"question":"春游的出行方式是什么？","rank":1,"text":"渡轮","correct":true,"recommended":[10]}
+{"question":"苹果公司开发了什么产品？","rank":1,"text":"iPhone","correct":true,"recommended":[11]}
+{"question":"小周收藏什么？","rank":1,"text":"邮票","correct":true,"recommended":[12]}
+{"question":"林晓爱吃的水果叫什么？","rank":1,"text":"苹果","correct":true,"recommended":[1]}
+{"question":"陈雨上班的地方是哪里？","rank":1,"text":"宁波","correct":true,"recommended":[6]}
+{"question":"小林那台苹果笔记本是谁给的？","rank":2,"text":"朋友","correct":true,"recommended":[8]}
+{"question":"入秋那趟郊游用的哪种交通工具？","rank":1,"text":"地铁","correct":true,"recommended":[14]}
+{"question":"小林那台苹果笔记本是谁给的？","withLibrary":true,"rank":2,"text":"朋友","correct":true,"recommended":[8],"knowledge":[{"category":"苹果笔记本","item":"MacBook","evidence":{"blockers":[],"bounds":[1,1],"confidence":1,"steps":["lib:devices-v1:macbook"],"supplemental":[],"zero":false}}]}
+{"goal":{"relation":"可进入","args":["小林","北馆"]},"proof":true,"text":"[\"supported\",true,0.74,[19,20]]","correct":true}
+{"goal":{"relation":"可查阅","args":["小林","北馆档案"]},"proof":true,"text":"[\"supported\",true,0.422,[19,20,21]]","correct":true}
+{"goal":{"relation":"亮灯","args":["乙室"]},"proof":true,"text":"[\"unknown\", false, null, []]","correct":true}
+{"goal":{"relation":"喜欢","args":["小荷","梨"]},"proof":true,"text":"[\"unknown\", false, null, []]","correct":true}
+{"goal":{"relation":"喜欢","args":["小青","咖啡"]},"proof":true,"text":"[\"conflict\",false,0.8,[25]]","correct":true}
+{"goal":{"relation":"适合","args":["小青","咖啡体验课"]},"proof":true,"text":"[\"supported\",false,null,[25,27]]","correct":true}
+{"goal":{"relation":"开放","args":["南馆"]},"proof":true,"text":"[\"refuted\",true,0.6,[28]]","correct":true}
+{"goal":{"relation":"赞同","args":["小白",{"relation":"喜欢","args":["小荷","梨"],"confidence":1}]},"proof":true,"text":"[\"supported\", true, 0.35, [31]]","correct":true}
+{"privateCycle":true,"verification":{"negative":null,"positive":{"blockers":[],"bounds":[0.422,0.422],"confidence":0.422,"steps":[1,2,3],"supplemental":[4,5],"zero":false},"reliable":true,"status":"supported"},"text":"0.422"}
+{"questions":12,"logic":8,"degraded":0,"recommended":12,"recommendationHits":12,"top1":10,"top3":12,"answer":12,"proof":8,"interpretation":8,"errors":0,"library":true,"personal":true}
