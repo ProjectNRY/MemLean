@@ -29,7 +29,9 @@ description: 使用 MemLean MCP 记录和查找结构化记忆，分辨同名实
 {"relation":"认为","args":["Nyirusu",{"ref":1}],"confidence":0.8}
 ```
 
-等价简写为 `{"agent":"Nyirusu","relation":"喜欢","args":["CyanFalse","苹果（水果）"],"confidence":0.8}`。仅在明确知道谁持有该判断时指定 agent。“赞同”与“认为”都可按主体解包一层，保留原关系名。写入只给命题分配编号。不要擅自把转述归给被转述者，不要为通过核验而重写目标。未知概率留空。“不喜欢”用“喜欢”加 negated:true。“甲反对 P”按“甲赞同非 P”读取。“甲不认为 P”用外层 negated 表达，不产生对非 P 的认同。缺少甲的判断时留空。duplicate 表示已复用原节点，其余警告提示图中存在其他版本。
+等价简写为 `{"agent":"Nyirusu","relation":"喜欢","args":["CyanFalse","苹果（水果）"],"confidence":0.8}`。仅在明确知道谁持有该判断时指定 agent。“赞同”与“认为”都可按主体解包一层，保留原关系名。写入分配编号，遇到与生效库重复或冲突的意见时在 findings 中登记。不要擅自把转述归给被转述者，不要为通过核验而重写目标。未知概率留空。“不喜欢”用“喜欢”加 negated:true。“甲反对 P”按“甲赞同非 P”读取。“甲不认为 P”用外层 negated 表达，不产生对非 P 的认同。缺少甲的判断时留空。
+
+同一主体和定语下，P[0.8] 与 ¬P[0.2] 的估计重复。Remember 提示 `duplicate` 时，用 `stored` 区分原行复用与新增反向表述。保留返回的实际编号以便追溯来源。P[0.8] 与 ¬P[0.3] 则提示 `conflict`。单凭写入提示不能改变主体信念。
 
 when 表达“若前件则后件”。例如小澄采纳一条条件规则。
 
@@ -83,7 +85,7 @@ Recall 的 `senses` 提供同名候选与引用编号，`entityHints` 提供匹�
 
 查询任何命题节点，包括只被引用的节点。按 id、外层 relation、直接实体参数 entity 取交集。nextAfterId 非空时传入 afterId 继续。depth=0 展开根并保留主宾端点中的 ref，默认 depth=6。沿引用继续查看可用 `{"id":2,"depth":0}`。counts 的 E、P、R 为实体、未展开引用、已展开关系的出现次数，E+P=R+1。
 
-用 `{"library":true,"agent":"小澄"}` 列出公共公理、该主体的导入项、授权输入和收纳证明。kind 为 input 时 via 指向意见，kind 为 proof 时用 reviewer 和 key 引用。库编号保留完整的 lib:模块名:条目。
+用 `{"library":true,"agent":"小澄"}` 列出公共公理、该主体的导入项、生效前提和收纳证明。kind 为 input 时 via 指向意见，kind 为 proof 时用 reviewer 和 key 引用。库编号保留完整的 lib:模块名:条目。
 
 用 `{"references":1,"relation":"发生在","depth":0}` 反查直接引用 P1 的事件记录。再按 `{"entity":"E0","depth":1}` 汇集该事件的动作和属性。entityInfo.wiki 是实体说明全文。
 
@@ -103,7 +105,7 @@ entityHints 提供实体名与 Wiki 摘录，供消歧。多个义项仍可能�
 
 未指定主体时，premises 仅是这次校验的假设。默认精确检查，belief:true 启用具体规则和概率。提供 agent 后，本地编号按对应主体的阅读规则解包。引用已收纳信念用 `{"reviewer":"小澄","key":"实际 key"}` 并传 belief:true。不要混用主体。
 
-报告正反方向、steps、supplemental 和 blockers。unknown 表示没有路径，incomplete 表示预算不足，conflict 表示正反都有依据。reliable 描述所选推导的可靠性。confidence 为空时仅报告 bounds。
+报告正反方向、steps、supplemental 和 blockers。unknown 表示没有路径，incomplete 表示预算不足，conflict 表示存在不兼容的证据。互补估计列入 duplicates，不能当成额外的独立依据。reliable 描述所选推导的可靠性。confidence 为空时仅报告 bounds。
 
 ### 有限域全称和存在
 
@@ -117,9 +119,11 @@ entityHints 提供实体名与 Wiki 摘录，供消歧。多个义项仍可能�
 
 ## Cognize
 
-仅在用户要求整理时调用。reviewer 是主体。传入 reading 将替换该主体保存的阅读集合，空数组清空，省略保持不变。不要用少量检索候选覆盖未知的阅读集合。completed 仅记录进度。对 belief 任务核对来源和可靠性后用 adopt 数组传入实际任务 key。include 提交本主体意见编号，需要独立证明或宿主授权。不要把发言、reading、重复出现或模型推荐当作授权。blocked 是本轮未通过项，pending 是待处理的授权，returned 是失去支持或冲突的旧证明。需要复审时下一轮用 resolve:true，不同人同权的争议留待处理。exportLibrary:true 可重建模块。返回的 library.path 含有证明所需的私人内容，勿擅自外发。
+仅在用户要求整理时调用。reviewer 是主体。传入 reading 将替换该主体保存的阅读集合，空数组清空，省略保持不变。不要用少量检索候选覆盖未知的阅读集合。completed 仅记录进度。对 belief 任务核对来源和可靠性后用 adopt 数组传入实际任务 key。include 提交本主体已有的意见编号。发言、假设阅读和模型推荐都不能代替主体的明确态度。exportLibrary:true 可重建模块。返回的 library.path 含有证明所需的私人内容，勿擅自外发。
 
-对于新前提，可信宿主可在认证发起人后调用以下接口。示例中的 `opinion` 是赞同编号，`issuer`、`priority`、`time` 来自宿主。
+假定 P1 是内容，编号 2 的 P2 是「Nyirusu 赞同 P1」[0.8]。调用 `Cognize({"reviewer":"Nyirusu","include":[2]})` 即可提交。通过一致性核验后，P1 可作为 Nyirusu 的私人前提。授权记录、时间和原文等信息按需补充。
+
+可信宿主可在认证发起人后调用以下接口。示例中的 `opinion` 是赞同编号，`issuer`、`priority`、`time` 来自宿主。
 
 ```js
 import { Memory } from '@nyirusu/memlean/memory'
@@ -133,7 +137,14 @@ try {
 }
 ```
 
-MCP 仍提供五个工具，模型无权自行指定授权。普通冲突保留原库。宿主明确指定 `force:true` 时，直接冲突双方退出生效库，关联证明重验。下一轮用 `Cognize({"reviewer":"小澄","resolve":true})` 按权限与同一授权人的时间复核。不同人同权的分歧保留待审。
+MCP 提供五个工具。只有宿主可登记授权元数据。收纳后保留 SQL 引用。后续 Remember 和带 agent 的 Recall 返回 findings 时，用 opinion 定位意见，用 via 核对现有依据。verification 仍是当前库的推演结果。不要用待审意见覆盖该结果。
+
+- 对 ¬P1[0.2]，下一轮 Cognize 会复核重复。duplicates 中 removed 为 true 时，SQL 意见编号已删除，后续使用 via。若有引用或来源，保留原编号。
+- 对 ¬P1[0.3]，先查 pending 和 blocked。即使有 force 也不会自动外溢。假设冲突意见编号为 8，明确选定修复侧后，在后续调用中使用以下两种操作之一。
+- 撤回 SQL 侧意见用 `Cognize({"reviewer":"Nyirusu","repair":{"opinion":8,"side":"sql"}})`。保留原文、事件和生效信念。
+- 修复私人库用 `Cognize({"reviewer":"Nyirusu","repair":{"opinion":8,"side":"lean"}})`。核对 changes 中外溢的依据和 returned 中退回的证明。公共及导入模块只读。新意见仍待审。
+
+外溢后可在新一轮通过 include 提交选定意见。若宿主提供了完整的权限信息，也可用 `Cognize({"reviewer":"Nyirusu","resolve":true})` 按权限与同一发起人的时间复核。缺少依据或不同人同权的分歧留待处理。
 
 ## 事件与实体 Wiki
 
@@ -153,10 +164,10 @@ MCP 仍提供五个工具，模型无权自行指定授权。普通冲突保留�
 ## 前置知识和私人 Lean 库
 
 - 将 MEMLEAN_BASELIB 指向受信任的[公共 Lean 库](../../knowledge/Public_Devices.lean)可加载两个苹果义项和 MacBook 分类。公共模块以 Public_ 开头。只需静态分类时也可填写[公理数据文件](../../knowledge/example.json)。默认不加载。
-- Cognize 用 `adopt` 明确赞同并收纳可靠的 belief 任务，用 `include` 提交已有的主体意见。`Query({"library":true,"agent":"小澄"})` 列出生效的输入、推导和外部库。用 `exportLibrary:true` 重新生成 Lean 文件。可用 `exportInputs` 指定本次公开的授权前提，收纳的证明仍会包含其依据。文件按私人数据保管。
+- Cognize 用 `adopt` 明确赞同并收纳可靠的 belief 任务，用 `include` 提交已有的主体意见。`Query({"library":true,"agent":"小澄"})` 列出生效的输入、推导和外部库。用 `exportLibrary:true` 重新生成 Lean 文件。可用 `exportInputs` 指定本次公开的私人前提，收纳的证明仍会包含其依据。文件按私人数据保管。
 - 在接收端安装[指定版本的 Lean](../../lean-toolchain)，把 MEMLEAN_IMPORTS 设为可信模块的绝对路径。启动时会编译并执行指定源码。可用[合成示例模块](../../knowledge/Private_fb945ea3ebee37c8f111156d.lean)验证。对空库调用 `Recall({"agent":"小澄","query":"小林能查阅北馆档案吗","goal":{"relation":"可查阅","args":["小林","北馆档案"]}})`，结果为 0.422。其他主体不会继承这条先验。
 
-0.0.4 使用独立数据库格式。设置 MEMLEAN_DB 指向新文件。只导入使用当前三元组定义生成的 Lean 模块。
+本开发版使用 SQLite 格式 5。设置 MEMLEAN_DB 指向新文件。只导入使用当前三元组定义生成的 Lean 模块。
 
 ## 测试
 
@@ -172,7 +183,7 @@ MCP 仍提供五个工具，模型无权自行指定授权。普通冲突保留�
 
 从源码构建时，安装[指定版本的 Lean](../../lean-toolchain)，依次运行 `npm ci` 和 `npm run build`，再从第 2 步开始。使用公共 Lean 模块、导出私人库或运行演示时，需要在包目录里能执行 `lean --version` 并得到 4.36.0。
 
-**试跑一轮**。在构建目录或解压目录执行 `npm run demo`。[示例](../../examples/iterate.mjs) 只用临时库和合成数据，展示发言、假设、正式收纳、重复 100 轮、冲突外溢及复审。退出时清除临时数据。不需要模型密钥。
+**试跑一轮**。在构建目录或解压目录执行 `npm run demo`。[示例](../../examples/iterate.mjs) 只用临时库和合成数据，展示发言、假设、正式收纳、重复 100 轮、报告冲突、明确选择外溢及复审。退出时清除临时数据。不需要模型密钥。
 
 ## 模型配置
 

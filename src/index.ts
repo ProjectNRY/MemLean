@@ -121,6 +121,8 @@ export function quantify(premises: Proposition[], priors: (Prior | undefined)[],
 
 export interface Answer {
   readonly status: 'supported' | 'refuted' | 'conflict' | 'unknown'
+  /** Redundant estimates of the same probability, never additional votes. */
+  readonly duplicates?: readonly number[]
   /** Zero-based premise indices for the goal, or null if no proof was found. */
   readonly positive: readonly number[] | null
   /** Independently derived evidence for the explicit negation of the goal. */
@@ -176,6 +178,7 @@ export interface EvidencePath {
 
 export interface Assessment {
   status: Answer['status']
+  duplicates?: number[]
   reliable: boolean
   estimateConflict?: true
   membership?: { item: string; category: string }
@@ -211,6 +214,18 @@ export function decideAuthority(authorities: Authority[]) {
 
 export function incompatible(compare: Proposition, others: Proposition[]) {
   return invoke<boolean[]>(encode({ compare, others }))
+}
+
+type Opposite = 'duplicate' | 'probability_conflict' | 'opposite'
+export function compareInputs(compare: Proposition, others: Proposition[], priors?: (Prior | undefined)[]) {
+  return invoke<(Opposite | 'compatible' | 'conflict')[]>(encode({ compare, others, priors, details:true }))
+}
+
+// The database has matched the predicate and both endpoints by ID.
+// No need to expand a possibly large quoted subtree to compare its annotations.
+export function oppositeScores(relation: string, score: number | undefined, others: (number | undefined)[]) {
+  if (!others.length) return []
+  return invoke<Opposite[]>(encode({ oppositeScores:relation, score:score ?? null, others }))
 }
 
 function invoke<T>(input: string): T {

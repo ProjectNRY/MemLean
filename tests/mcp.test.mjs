@@ -154,6 +154,8 @@ test('association paths require Lean evidence and survive independently of revie
   owner.authorize({ reviewer:'A', opinion:denial.id, issuer:'fixture', priority:1, time:2, force:true })
   owner.close()
   await call('Cognize', {reviewer:'A', include:[denial.id]})
+  assert.deepEqual((await recall('A')).path.proof.evidence,[id])
+  await call('Cognize', {reviewer:'A', repair:{opinion:denial.id,side:'lean'}})
   const conflict = await call('Check', { premises: [id, denial.id], agent:'A', goal: relation })
   assert.equal(conflict.status,'conflict')
   assert.deepEqual(conflict.positive.steps,[id])

@@ -1,5 +1,5 @@
 import { definition, check, not, type Proposition } from './index.js'
-import type { Group } from './memory.js'
+import type { Group } from './catalog.js'
 
 type Assertion = { id: number; value: Proposition }
 export type Pair = { ids: [number, number]; reviewer?: string; evidence: number[] }

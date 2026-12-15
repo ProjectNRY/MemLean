@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto'
-import { assess, definition, type Assessment, type EvidencePath, type Prior, type Proposition } from './index.js'
+import { assess, compareInputs, definition, type Assessment, type EvidencePath, type Prior, type Proposition } from './index.js'
 
 export type Entry = { id: number | string; value: Proposition; prior?: Prior }
+
+export function compareEntries(candidate: Proposition, entries: Entry[]) {
+  return compareInputs(candidate, entries.map(e => e.value),
+    entries.some(e => e.prior) ? entries.map(e => e.prior) : undefined)
+}
 
 // Ignore polarity and only the outer score when looking up BOTH sides.
 // Quotes are opaque. The index only selects premises, Lean derives all answers.
@@ -41,7 +46,9 @@ export function mapEvidence(rows: Entry[], answer: Assessment) {
   const path = (side: EvidencePath | null) => side && ({
     ...side, steps: side.steps.map(id), supplemental: side.supplemental.map(id), blockers: side.blockers.map(id),
   })
-  return { ...answer, positive: path(answer.positive), negative: path(answer.negative) }
+  const { duplicates, ...result } = answer
+  return { ...result, positive: path(answer.positive), negative: path(answer.negative),
+    ...(duplicates?.length && { duplicates: duplicates.map(id) }) }
 }
 
 export class Beliefs {
@@ -49,12 +56,48 @@ export class Beliefs {
   private readonly index = new Map<string, Entry[]>()
   readonly targets = new Map<string, Proposition>()
   private readonly categories = new Map<string, Proposition>()
+  readonly duplicateInputs = new Map<number, Entry['id']>()
 
   entries() { return [...this.byId.values()] }
+  get empty() { return !this.byId.size }
 
   fork(extra: Entry[]) {
     const next = new Beliefs()
     for (const { id, value, prior } of [...this.entries(), ...extra]) next.add(id, value, prior)
+    for (const [id, via] of this.duplicateInputs) next.duplicateInputs.set(id, via)
+    return next
+  }
+
+  // The incoming opinion is always compared to the existing representative.
+  // A reverse exclusion can concern either endpoint of a rule.
+  compare(value: Proposition) {
+    const link = connective(value)
+    const rows = new Set(this.index.get(key(value)))
+    if (link) for (const term of [link.left, link.right]) {
+      for (const entry of this.index.get(key(term)) ?? []) {
+        if (connective(entry.value)) rows.add(entry)
+      }
+    }
+    if (!rows.size) return []
+    const entries = [...rows]
+    return compareEntries(value, entries).map((kind, i) => ({ kind, via: entries[i].id }))
+  }
+
+  duplicateOf(value: Proposition) {
+    const other = (this.index.get(key(value)) ?? []).filter(e => key(e.value) === key(value))
+    if (!other.length) return
+    const matches = compareEntries(value, other)
+    return other.find((_, i) => matches[i] === 'duplicate')?.id
+  }
+
+  withActive(entries: Entry[]) {
+    const next = this.fork([])
+    for (const { id, value } of entries.toSorted((a,b) => Number(a.id) - Number(b.id))) {
+      if (typeof id !== 'number') throw Error('本地意见需要命题编号')
+      const via = next.duplicateOf(value)
+      if (via === undefined) next.add(id, value)
+      else next.duplicateInputs.set(id, via)
+    }
     return next
   }
 

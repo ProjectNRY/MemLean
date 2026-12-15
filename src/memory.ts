@@ -4,8 +4,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import { apply, bind, check, entity, implies, quantify, readOpinion, relation, definition, type Pattern,
-  type Argument, type Prior, type Proposition } from './index.js'
-import { activeIds, authorize, grant, ledger, manage } from './lifecycle.js'
+  type Prior, type Proposition } from './index.js'
+import { activeIds, authorize, encounter, grant, ledger, manage } from './lifecycle.js'
 import { provenance, recordSource, source } from './provenance.js'
 import { Beliefs, evaluate, key, mapEvidence, type Entry } from './beliefs.js'
 import { choose } from './models.js'
@@ -13,7 +13,10 @@ import { cognize, review, reviewer, saved, savedBelief } from './cognize.js'
 import { isAssociation, isAttitude } from './associations.js'
 import { Graph, digest, initialize, type Term } from './storage.js'
 import { importModule, privateModule, writeModule } from './private.js'
+import { Catalog, describe } from './catalog.js'
 import { entityHints, retrieve } from './retrieval.js'
+
+export type { Group } from './catalog.js'
 
 const name = z.string().min(1).max(128).regex(/^[^\p{Cc}]+$/u)
 const fields = {
@@ -72,34 +75,14 @@ export const query = z.strictObject({
 
 type Input = z.infer<typeof statement>
 type Ref = z.infer<typeof reference>
-type Variant = { id: number; confidence?: number; negated: boolean }
-export type Group = {
-  id: number; key: string; atom: Proposition; variants: Variant[]
-  entities: string[]; text: string; signed: string
-  candidate: { relation: string; args: (string | object)[]; variants: Variant[] }
-}
-
-// Preserve argument boundaries and quoted attitudes in the MCP response.
-// The natural-language rendering below is only used for model input.
-function describe(arg: Proposition): object
-function describe(arg: Argument): string | object
-function describe(arg: Argument): string | object {
-  if (arg.kind === 'Entity') return arg.id
-  return { relation: arg.relation.id, args: arg.args.map(describe), confidence: arg.confidence,
-    ...(arg.negated && { negated: true }) }
-}
-
-function render(arg: Argument): string {
-  if (arg.kind === 'Entity') return arg.id
-  const score = arg.confidence === undefined ? '' : '（置信度 ' + arg.confidence + '）'
-  const args = arg.args.map(value => value.kind === 'Entity' ? value.id : '「' + render(value) + '」')
-  const text = args[0] + ' ' + arg.relation.id + ' ' + args[1] + score
-  return arg.negated ? '并非「' + text + '」' : text
-}
+type Finding = NonNullable<ReturnType<typeof encounter>>
 
 export class Memory {
   private readonly db: DatabaseSync
   private readonly graph: Graph
+  private catalog = new Catalog()
+  private dataVersion?: number
+  private readonly contexts = new Map<string | undefined, Beliefs>()
   private readonly libraries = new Map<string, { value: Proposition; prior?: Prior; owner?: string }>()
 
   constructor(path = process.env.MEMLEAN_DB || fileURLToPath(new URL('../data/memory.sqlite', import.meta.url))) {
@@ -147,6 +130,18 @@ export class Memory {
   }
 
   close() { this.db.close() }
+
+  private invalidate() {
+    this.contexts.clear()
+    this.graph.clearCache()
+    this.catalog = new Catalog()
+  }
+
+  private sync() {
+    const version = Number(this.db.prepare('PRAGMA data_version').get()!.data_version)
+    if (version !== this.dataVersion) this.invalidate()
+    this.dataVersion = version
+  }
 
   private accessible(owner?: string, agent?: string) {
     return !owner || (!!agent && owner === 'Private_' + digest(agent).slice(0, 24))
@@ -198,22 +193,52 @@ export class Memory {
   }
 
   private context(agent?: string) {
+    const cached = this.contexts.get(agent)
+    if (cached) return cached
     const beliefs = this.librariesFor(agent)
-    if (agent) for (const id of activeIds(this.graph, agent)) {
+    const current = agent ? beliefs.withActive(activeIds(this.graph, agent).map(id => {
       const entry = this.read(id, agent)
-      if (!entry) throw Error('失效的授权前提 #' + id)
-      beliefs.add(id, entry.value)
+      if (!entry) throw Error('失效的私人前提 #' + id)
+      return entry
+    })) : beliefs
+    if (!agent || current.localIds().size) this.contexts.set(agent, current)
+    return current
+  }
+
+  private findings(agent: string, beliefs: Beliefs, touched: Iterable<number>, warnings: string[]) {
+    if (beliefs.empty) return []
+    const contents = new Set<number>()
+    for (const id of touched) {
+      const p = this.graph.row(id)
+      contents.add(id)
+      if (p.left === agent && typeof p.right === 'number' && isAttitude(p.relation)) contents.add(p.right)
     }
-    return beliefs
+    const found: Finding[] = []
+    for (const id of this.graph.opinions(agent, contents)) {
+      try {
+        const candidate = this.read(id, agent)
+        if (!candidate) continue
+        const issue = encounter(this.graph, agent, beliefs, candidate)
+        if (issue) found.push(issue)
+      } catch (err) {
+        // A large quotation remains addressable even if Lean cannot inspect
+        // it in a single request. Never nominate truncated material.
+        if (!(err instanceof RangeError)) throw err
+        if (!warnings.includes('review_incomplete')) warnings.push('review_incomplete')
+      }
+    }
+    return found
   }
 
   /** Trusted host API. This method is deliberately absent from the MCP tool list. */
   authorize(input: z.infer<typeof grant>) {
+    this.sync()
     const data = grant.parse(input)
     return authorize(this.graph, data, this.read(data.opinion, data.reviewer))
   }
 
   check(input: z.infer<typeof verify>) {
+    this.sync()
     const { premises: selection, goal, belief, agent, pattern, quantifier, domain } = verify.parse(input)
     const rows = new Map<number | string, Entry>()
     const owners = new Set(selection.flatMap(s => typeof s === 'object' ? [s.reviewer] : []))
@@ -256,11 +281,12 @@ export class Memory {
     const map = (indices: readonly number[] | null) => indices?.map(i => ids[i]) ?? null
     return {
       status: result.status, positive: map(result.positive), negative: map(result.negative),
+      ...(result.duplicates && { duplicates: map(result.duplicates) }),
       ...(result.association && { association: map(result.association) }),
     }
   }
 
-  remember(input: Input): ReturnType<Graph['put']> & Partial<ReturnType<typeof recordSource>>
+  remember(input: Input): ReturnType<Graph['put']> & Partial<ReturnType<typeof recordSource>> & { findings?:Finding[] }
   remember(input: z.infer<typeof article>): ReturnType<Graph['setWiki']>
   remember(input: z.infer<typeof remember>): ReturnType<Graph['put']> | ReturnType<Graph['setWiki']>
   remember(input: z.infer<typeof remember>) {
@@ -271,6 +297,7 @@ export class Memory {
     const parsed = statement.parse(input)
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      this.sync()
       // Insert directly from IDs, without walking or serializing a referenced subtree.
       const put = (v: Input | Ref): number => {
         if ('ref' in v) return typeof v.ref === 'number'
@@ -296,16 +323,25 @@ export class Memory {
         c = rule ? 1 : c
       }
       const result = this.graph.put(l, predicate, r, sign, c)
+      let findings: Finding[] = []
+      if (!sign && typeof l === 'string' && typeof r === 'number' && isAttitude(predicate)) {
+        const projected = this.graph.opinionWarnings(result.id, predicate, r, c)
+        findings = this.findings(l, this.context(l), [result.id], result.warnings)
+        result.warnings = [...new Set([...result.warnings, ...projected,
+          ...findings.map(f => f.reason === 'duplicate' ? 'duplicate' : 'conflict')])]
+      }
       const origin = parsed.source && recordSource(this.graph, result.id, parsed.source)
       this.db.exec('COMMIT')
-      return origin ? { ...result, ...origin } : result
+      return { ...result, ...origin, ...(findings.length && { findings }) }
     } catch (error) {
       this.db.exec('ROLLBACK')
+      this.invalidate()
       throw error
     }
   }
 
   query({ id, library, entity, relation, references, agent, pattern, depth = 6, afterId = 0, limit = 12 }: z.infer<typeof query>) {
+    this.sync()
     const template = pattern && this.template(pattern, agent)
     const match = (p: Proposition) => {
       if (!template) return {}
@@ -341,17 +377,26 @@ export class Memory {
     const values: (number | string)[] = [afterId]
     if (id !== undefined) { conditions.push('id = ?'); values.push(id) }
     if (relation !== undefined) { conditions.push('relation_id = ?'); values.push(relation) }
-    if (references !== undefined) {
-      conditions.push('(subject_prop = ? OR object_prop = ?)')
-      values.push(references, references)
+    const either = (slot:'prop'|'entity', ref:number) => {
+      conditions.push(`id IN (SELECT id FROM propositions WHERE subject_${slot}=? AND id>?
+        UNION ALL SELECT id FROM propositions WHERE object_${slot}=? AND id>?)`)
+      values.push(ref, afterId, ref, afterId)
     }
-    if (entity !== undefined) {
-      conditions.push('EXISTS (SELECT 1 FROM entities e WHERE e.id IN (subject_entity,object_entity) AND e.name = ?)')
-      values.push(entity)
-    }
+    if (references !== undefined) either('prop', references)
+    if (entity !== undefined) either('entity', Number(this.db.prepare('SELECT id FROM entities WHERE name=?').get(entity)?.id ?? 0))
     if (template) {
       conditions.push('relation_id = ? AND negated = ?')
       values.push(template.wire.relation, Number(template.wire.negated))
+      for (const [i,t] of pattern!.args.entries()) {
+        const side = i ? 'object' : 'subject'
+        if (typeof t === 'string') {
+          conditions.push(side + '_entity = (SELECT id FROM entities WHERE name = ?)')
+          values.push(t)
+        } else if ('ref' in t && typeof t.ref === 'number') {
+          conditions.push(side + '_prop = ?')
+          values.push(t.ref)
+        }
+      }
     }
     const rows = this.db.prepare(`SELECT id FROM propositions WHERE ${conditions.join(' AND ')} ORDER BY id`)
     const records = []
@@ -369,43 +414,11 @@ export class Memory {
     return { ...(entity !== undefined && { entityInfo: this.graph.entityInfo(entity) }), records, nextAfterId }
   }
 
-  private snapshot() {
-    let skipped = 0
-    const bodies = new Map<string, { atom: Proposition; variants: Variant[] }>()
-    for (const row of this.db.prepare("SELECT id FROM propositions ORDER BY id").iterate()) {
-      let value: Proposition
-      try {
-        value = this.graph.get(Number(row.id))
-      } catch (err) {
-        if (!(err instanceof RangeError)) throw err
-        skipped++
-        continue
-      }
-      const { confidence, ...rest } = value
-      const body = { ...rest, negated: false }
-      const key = JSON.stringify(body)
-      const group = bodies.get(key) ?? { atom: body, variants: [] as Variant[] }
-      group.variants.push({ id: Number(row.id), negated: value.negated, confidence })
-      bodies.set(key, group)
-    }
-    const groups: Group[] = [...bodies].map(([key, { atom, variants }]) => {
-      const text = render(atom)
-      const signs = new Set(variants.map(v => v.negated))
-      const signed = signs.size === 2 ? text + '（同时有肯定和否定记录）'
-        : signs.has(true) ? '并非「' + text + '」' : text
-      return {
-        id: variants[0].id, key, atom, variants, text, signed,
-        entities: [...new Set(atom.args.flatMap(arg => arg.kind === 'Entity' ? [arg.id] : []))],
-        candidate: { relation: atom.relation.id, args: atom.args.map(describe), variants },
-      }
-    })
-    return { groups, skipped }
-  }
-
   cognize(input: z.infer<typeof cognize>) {
     input = cognize.parse(input)
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      this.sync()
       if (input.reading) {
         this.db.prepare('DELETE FROM review_inputs WHERE reviewer = ?').run(input.reviewer)
         const add = this.db.prepare('INSERT OR IGNORE INTO review_inputs VALUES (?,?)')
@@ -415,57 +428,66 @@ export class Memory {
         }
       }
       const { reviewer } = input
-      const { groups } = this.snapshot()
       const graph = new Graph(this.db)
-      const { beliefs, ordinary, changes, blocked } = manage(graph, reviewer,
-        this.librariesFor(reviewer), id => this.read(id, reviewer), input.include ?? [], !!input.resolve)
-      const result = review(graph, groups.filter(g => !isAssociation(g)), input, beliefs, describe, ordinary)
-      const publish = input.exportLibrary || input.exportInputs || input.adopt?.length || changes.length ||
+      const { beliefs, ordinary, changes, blocked, duplicates } = manage(graph, reviewer,
+        this.librariesFor(reviewer), id => this.read(id, reviewer), input.include ?? [], !!input.resolve, input.repair)
+      if (duplicates.some(d => d.removed)) this.invalidate()
+      const groups = [...this.catalog.refresh(this.graph).groups.values()].filter(g => !isAssociation(g))
+      const changed = changes.some(r => r.state === 'active' || r.state === 'spilled')
+      const result = review(graph, groups, input, beliefs, describe, ordinary, changed)
+      const publish = input.exportLibrary || input.exportInputs || input.adopt?.length || changed ||
         result.proofChanges.length || result.adopted
-      const library = publish && writeModule(privateModule(graph, this.context(reviewer), reviewer, input.exportInputs))
-      const state = ledger(graph, reviewer)
+      const library = publish && writeModule(privateModule(graph, beliefs, reviewer, input.exportInputs))
+      const state = [...ledger(graph, reviewer).values()]
       this.db.exec('COMMIT')
-      return { ...result, changes, blocked, active: beliefs.localIds().size,
-        pending: state.filter(r => r.state === 'pending' || r.state === 'spilled')
-          .map(({ opinion, issuer, priority, time, state, reason }) => ({ opinion, issuer, priority, time, state, reason })),
+      if (changed) this.contexts.delete(reviewer)
+      return { ...result, changes, blocked, duplicates, active: beliefs.localIds().size,
+        pending: state.filter(r => r.state !== 'active' || r.reason)
+          .map(({ opinion, grants, state, reason }) => ({ opinion, grants, state, reason })),
         ...(library && { library }) }
     } catch (error) {
       this.db.exec('ROLLBACK')
+      this.invalidate()
       throw error
     }
   }
 
   async recall({ query, limit = 5, hops = 2, agent: scope, reading, goal, pattern }: z.infer<typeof recall>) {
+    this.sync()
     const matched = pattern && this.query({ pattern, agent:scope, limit, depth:0 })
     const input = reading ?? (scope ? this.selected(scope) : undefined)
     if (reading && !scope) throw Error('reading 需要 agent')
-    const { groups, skipped } = this.snapshot()
+    const catalog = this.catalog.refresh(this.graph)
     const beliefs = this.context(scope)
     const opinions = scope ? [...new Set(input)].flatMap(id => this.read(id, scope) ?? []) : []
     const scenario = scope && input?.length ? beliefs.fork(opinions) : undefined
     const target = goal && this.resolve(goal, scope)
     const verification = target && beliefs.verify(target)
     const readingVerification = target && scenario?.verify(target)
+    const goalGroup = target && catalog.groups.get(key(target))
     const goalIds = target && (goal && 'ref' in goal && typeof goal.ref === 'number'
-      ? [goal.ref] : groups.filter(g => g.key === key(target)).flatMap(g =>
-          g.variants.filter(v => v.negated === target.negated).map(v => v.id)))
+      ? [goal.ref] : goalGroup?.variants.filter(v => v.negated === target.negated).map(v => v.id) ?? [])
     const sources = goalIds && provenance(this.graph, goalIds)
     // Evidence has its own origin. A report about an antecedent must never
     // be presented as a report about the conclusion.
     const evidenceIds = new Set((verification && verification.status !== 'incomplete' ?
       [verification.positive, verification.negative] : []).flatMap(side =>
       side ? [...side.steps, ...side.supplemental, ...side.blockers] : []))
+    if (verification && verification.status !== 'incomplete')
+      for (const id of verification.duplicates ?? []) evidenceIds.add(id)
+    for (const [id, via] of beliefs.duplicateInputs) if (evidenceIds.has(via)) evidenceIds.add(id)
     const evidence = []
-    const grants = scope && evidenceIds.size ? ledger(this.graph, scope) : []
+    const grants = this.db.prepare(`SELECT issuer,priority,time FROM endorsements WHERE reviewer=?
+      AND opinion=? AND state='active' AND issuer IS NOT NULL ORDER BY time,rowid`)
     for (const via of evidenceIds) {
       if (typeof via === 'string') {
         evidence.push({ via })
         continue
       }
       const content = this.graph.row(via).right
-      const issuers = grants.filter(r => r.state === 'active' && r.opinion === via)
-        .map(({ issuer, priority, time }) => ({ issuer, priority, time }))
-      evidence.push({ via, content, issuers,
+      const issuers = scope ? grants.all(scope, via).map(({issuer, priority, time}) => ({issuer, priority, time})) : []
+      const duplicateOf = beliefs.duplicateInputs.get(via)
+      evidence.push({ via, content, issuers, ...(duplicateOf !== undefined && { duplicateOf }),
         sources: provenance(this.graph, typeof content === 'number' ? [via, content] : [via]) })
     }
     const matches = (goal: Proposition) => {
@@ -473,8 +495,8 @@ export class Memory {
         goal.args.some(a => a.kind === 'Entity' && query.includes(a.id)) ||
         (target?.relation.id === goal.relation.id && JSON.stringify(target.args) === JSON.stringify(goal.args))
     }
-    const personal = scope ? saved(this.graph, beliefs, scope).filter(b => matches(b.goal))
-      .slice(0, limit).map(b => ({ key: b.key, goal: describe(b.goal), verification: b.verification })) : []
+    const personal = scope ? saved(this.graph, beliefs, scope, undefined, matches, limit)
+      .map(b => ({ key: b.key, goal: describe(b.goal), verification: b.verification })) : []
     const imported = [...this.libraries].filter(([, e]) => e.owner && this.accessible(e.owner, scope))
       .map(([id]) => beliefs.entry(id)).filter(b => matches(b.value))
       .slice(0, limit).map(b => ({ id: b.id, goal: describe(b.value), verification: beliefs.verify(b.value) }))
@@ -489,14 +511,24 @@ export class Memory {
       if (label.id !== item.id && !senses.has(k)) senses.set(k,{label:label.id,entity:item.id,via})
     }
     for (const entry of beliefs.entries()) suggest(entry.value, entry.id)
-    for (const group of groups) {
+    for (const k of catalog.senses) {
+      const group = catalog.groups.get(k)!
       const variants = group.variants
       if (!variants.some(v => v.negated)) suggest(group.atom, group.id)
     }
     const hints = entityHints(this.db, query)
+    const groups = catalog.candidates(search, hints)
     const { top, path, warnings = [] } = await retrieve(this.db, groups, search, limit, hops, hints, scope, beliefs.localIds())
-    if (skipped) warnings.push('oversized_candidates_skipped')
-    const candidates = top.map(g => ({ ...g.candidate, verification: beliefs.verify(g.atom),
+    if (catalog.skipped) warnings.push('oversized_candidates_skipped')
+    const touched = new Set([...top.map(g => g.id), ...opinions.map(e => Number(e.id))])
+    for (const id of evidenceIds) if (typeof id === 'number') touched.add(id)
+    if (goalGroup) touched.add(goalGroup.id)
+    for (const row of matched?.records ?? []) if ('id' in row && typeof row.id === 'number') touched.add(row.id)
+    const findings = scope ? this.findings(scope, beliefs, touched, warnings) : []
+    const disputed = new Set<string>()
+    for (const f of findings) if (f.reason !== 'duplicate') disputed.add(key(this.read(f.opinion, f.reviewer)!.value))
+    if (disputed.size) warnings.push('conflict')
+    const candidates = top.map(g => ({ ...structuredClone(g.candidate), verification: beliefs.verify(g.atom),
       sources: provenance(this.graph, g.variants.map(v => v.id)),
       ...(scenario && { readingVerification: scenario.verify(g.atom) }) }))
     const readings = opinions.flatMap(({id, value}) => {
@@ -507,10 +539,10 @@ export class Memory {
       ...(senses.size && { senses: [...senses.values()].slice(0,32) }),
       ...(hints.length && { entityHints: hints.slice(0, limit).map(({ entity, excerpt }) => ({ entity, excerpt })) }),
       ...(personal.length && { personal }), ...(imported.length && { imported }),
-      ...(knowledge.length && { knowledge }), ...(warnings.length && { warnings }) }
+      ...(findings.length && { findings }), ...(knowledge.length && { knowledge }), ...(warnings.length && { warnings }) }
     // Unscoped recommendations identify matching records only. They never provide proof.
-    const eligible = top.filter((g, i) => candidates[i].verification.reliable ||
-      (!scope && candidates[i].verification.status === 'unknown' && g.variants.length === 1))
+    const eligible = top.filter((g, i) => !disputed.has(g.key) && (candidates[i].verification.reliable ||
+      (!scope && candidates[i].verification.status === 'unknown' && (g.variants.length === 1 || g.complementary))))
     if (!eligible.length || !process.env.MEMLEAN_DECISION_URL) return { ...result, recommendedIds: [] }
     try {
       const selected = await choose(query, eligible.map(g => g.signed))

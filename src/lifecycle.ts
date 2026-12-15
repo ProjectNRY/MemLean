@@ -1,40 +1,51 @@
 import { z } from 'zod'
 import { Beliefs, connective, key, type Entry } from './beliefs.js'
-import { decideAuthority, incompatible, type Proposition } from './index.js'
+import { decideAuthority, type Authority, type Proposition } from './index.js'
 import { digest, type Graph } from './storage.js'
 
-// Host-only. An MCP caller cannot supply authority or request a forced insertion.
+// Optional host metadata. Neither a grant nor its force flag changes a belief.
 export const grant = z.strictObject({
   reviewer: z.string().trim().min(1).max(128),
   opinion: z.int().positive(),
   issuer: z.string().trim().min(1).max(128),
   priority: z.int().positive(), time: z.int().nonnegative(), force: z.boolean().optional(),
 })
-type Row = Omit<z.infer<typeof grant>, 'force'> & {
-  rowid: number; topic: string; forced: number; state: 'active' | 'pending' | 'spilled' | 'superseded'
-  reason: string | null
+type Row = {
+  opinion: number; topic: string; state: 'active' | 'pending' | 'spilled' | 'superseded'
+  reason: string | null; grants: Authority[]
 }
 type Read = (id: number) => Entry | undefined
+type Repair = { opinion: number; side: 'sql' | 'lean' }
 
 function topic(p: Proposition) {
-  // A direct fact and a rule ending in its opposite can enter the same
-  // dispute. The grouping key nominates candidates, only Lean rejects one.
   return digest(key(connective(p)?.right ?? p))
 }
 
 export function authorize(graph: Graph, authorization: z.infer<typeof grant>, entry: Entry | undefined) {
   if (!entry) throw Error('授权对象须为指定主体的正向赞同或认为命题')
   const { reviewer, opinion, issuer, priority, time, force } = authorization
-  const input = graph.db.prepare(`INSERT INTO endorsements
-    (reviewer,opinion,issuer,priority,time,forced,state,topic)
-    VALUES(?,?,?,?,?,?,'pending',?) ON CONFLICT DO NOTHING`)
-    .run(reviewer, opinion, issuer, priority, time, Number(!!force), topic(entry.value))
-  if (!input.changes) {
-    const old = graph.db.prepare(`SELECT priority,forced FROM endorsements
-      WHERE reviewer=? AND opinion=? AND issuer=? AND time=?`).get(reviewer, opinion, issuer, time)!
-    if (old.priority !== priority || old.forced !== Number(!!force)) throw Error('同一授权记录不能改写')
+  const db = graph.db
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const old = db.prepare(`SELECT state,reason,topic FROM endorsements WHERE reviewer=? AND opinion=? LIMIT 1`)
+      .get(reviewer, opinion)
+    const input = db.prepare(`INSERT INTO endorsements
+      (reviewer,opinion,issuer,priority,time,forced,state,topic,reason)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
+      .run(reviewer, opinion, issuer, priority, time, Number(!!force),
+        old?.state ?? 'pending', old?.topic ?? topic(entry.value), old?.reason ?? null)
+    if (!input.changes) {
+      const prev = db.prepare(`SELECT priority,forced FROM endorsements
+        WHERE reviewer=? AND opinion=? AND issuer=? AND time=?`).get(reviewer, opinion, issuer, time)!
+      if (prev.priority !== priority || prev.forced !== Number(!!force)) throw Error('同一授权记录不能改写')
+    }
+    db.prepare('DELETE FROM endorsements WHERE reviewer=? AND opinion=? AND issuer IS NULL').run(reviewer, opinion)
+    db.exec('COMMIT')
+    return { opinion, stored: !!input.changes }
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
   }
-  return { opinion, stored: !!input.changes }
 }
 
 export function activeIds(graph: Graph, reviewer: string) {
@@ -43,12 +54,66 @@ export function activeIds(graph: Graph, reviewer: string) {
 }
 
 export function ledger(graph: Graph, reviewer: string) {
-  return graph.db.prepare(`SELECT rowid,* FROM endorsements WHERE reviewer=? AND state <> 'superseded'
-    ORDER BY time, rowid`).all(reviewer) as unknown as Row[]
+  const rows = new Map<number, Row>()
+  for (const r of graph.db.prepare(`SELECT * FROM endorsements WHERE reviewer=? AND state <> 'superseded'
+    ORDER BY time, rowid`).iterate(reviewer)) {
+    const opinion = Number(r.opinion)
+    const row: Row = rows.get(opinion) ?? { opinion, topic: String(r.topic), state: r.state as Row['state'],
+      reason: r.reason as string | null, grants: [] }
+    if (r.issuer !== null) row.grants.push({ issuer:String(r.issuer), priority:Number(r.priority), time:Number(r.time) })
+    rows.set(opinion, row)
+  }
+  return rows
 }
 
-// Compare the new closure with Lean, including downstream goals that were
-// consistent before the change. Incomplete searches cannot authorize a write.
+function enqueue(graph: Graph, reviewer: string, entry: Entry, reason: string | null) {
+  graph.db.prepare(`INSERT INTO endorsements(reviewer,opinion,state,topic,reason)
+    SELECT ?,?,'pending',?,? WHERE NOT EXISTS (
+      SELECT 1 FROM endorsements WHERE reviewer=? AND opinion=?)`)
+    .run(reviewer, entry.id, topic(entry.value), reason, reviewer, entry.id)
+}
+
+// Only compare the touched opinion with the selected library. In particular,
+// a quoted P1 or a report of P1 cannot serve as an opinion of the reviewer.
+function inspect(beliefs: Beliefs, candidate: Entry) {
+  const { value } = candidate
+  const comparisons = beliefs.compare(value).filter(c => c.via !== candidate.id)
+  const clashes = comparisons.filter(c => c.kind !== 'compatible' && c.kind !== 'duplicate')
+  const duplicate = comparisons.find(c => c.kind === 'duplicate')
+  if (clashes.length) return {
+    reason: clashes.some(c => typeof c.via === 'string') ? 'fixed_library' : 'direct_conflict',
+    via: clashes.map(c => c.via),
+  }
+  if (duplicate) return { reason:'duplicate', via:[duplicate.via] }
+  if (connective(value)) return
+  const verdict = beliefs.verify(value)
+  if (verdict.status === 'incomplete') return
+  if (verdict.negative) {
+    const trial = beliefs.fork([candidate]).verify(value)
+    if (trial.status !== 'incomplete' && trial.duplicates?.length)
+      return { reason:'duplicate', via:trial.duplicates }
+    return { reason:'inference_conflict', via:verdict.negative.steps }
+  }
+  if (verdict.estimateConflict && verdict.positive) return { reason:'estimate_conflict', via:verdict.positive.steps }
+}
+
+// Remember/Recall can only leave a review hint. Repeated encounters are idempotent.
+// Cognize must reproduce the finding before retiring SQL or withdrawing Lean inputs.
+export function encounter(graph: Graph, reviewer: string, beliefs: Beliefs, candidate: Entry) {
+  const opinion = Number(candidate.id)
+  const old = graph.db.prepare('SELECT state,reason FROM endorsements WHERE reviewer=? AND opinion=? LIMIT 1')
+    .get(reviewer, opinion)
+  if (old?.state === 'superseded' || old?.state === 'spilled' || old?.reason === 'awaiting_resolution') return
+  const issue = inspect(beliefs, candidate)
+  if (!issue || (old?.state === 'active' && issue.reason === 'duplicate')) return
+  if (!old) enqueue(graph, reviewer, candidate, issue.reason)
+  else if (old.reason !== issue.reason) graph.db.prepare(`UPDATE endorsements SET reason=?
+    WHERE reviewer=? AND opinion=? AND state IN ('pending','active')`).run(issue.reason, reviewer, opinion)
+  return { reviewer, opinion, ...issue }
+}
+
+// Check the proposed library, including downstream goals. The shortest
+// proof can hide an independent conditional estimate, so replay without it.
 function checkClosure(beliefs: Beliefs, value: Proposition) {
   const goals = new Map(beliefs.targets)
   goals.set(key(value), value)
@@ -60,23 +125,18 @@ function checkClosure(beliefs: Beliefs, value: Proposition) {
       problems.push({ goal, verification: result })
       continue
     }
-    // The shortest proof may be the direct assertion itself. Compare its
-    // estimate to an independent derivation, in either insertion order.
     if (!beliefs.targets.has(key(goal))) continue
     for (const estimate of beliefs.estimates(goal)) {
       const via = beliefs.verify(estimate.value, true)
       if (via.status === 'incomplete') throw Error('无法完整核验条件概率')
-      if (via.reliable && via.estimateConflict) {
-        problems.push({ goal, estimate:estimate.id, verification:via })
-      }
+      if (via.reliable && via.estimateConflict) problems.push({ goal, estimate:estimate.id, verification:via })
     }
   }
   return problems
 }
 
 export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read,
-  include: number[], resolve: boolean) {
-  const rows = ledger(graph, reviewer)
+  include: number[], resolve: boolean, repair?: Repair) {
   const entries = new Map<number, Entry>()
   function entry(id: number) {
     if (!entries.has(id)) {
@@ -86,161 +146,151 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
     }
     return entries.get(id)!
   }
-  const context = () => base.fork(rows.filter(r => r.state === 'active').map(r => entry(r.opinion)))
-  const write = graph.db.prepare('UPDATE endorsements SET state=?, reason=? WHERE rowid=?')
+  const requests = new Set(include)
+  for (const opinion of requests) enqueue(graph, reviewer, entry(opinion), null)
+  const rows = ledger(graph, reviewer)
+  const active = new Set([...rows.values()].filter(r => r.state === 'active').map(r => r.opinion))
+  const context = (omit = new Set<number>()) =>
+    base.withActive([...active].filter(id => !omit.has(id)).map(entry))
   const changes: { opinion: number; state: Row['state']; reason: string | null }[] = []
   const blocked: { opinion: number; reason: string; conflicts?: ReturnType<typeof checkClosure> }[] = []
-  const transition = (row: Row, state: Row['state'], reason: string | null = null) => {
-    if (row.state === state && row.reason === reason) return
-    write.run(state, reason, row.rowid)
-    row.state = state
-    row.reason = reason
-    changes.push({ opinion: row.opinion, state, reason })
-  }
-  const fixedByTopic = new Map<string, Proposition[]>()
-  for (const {value} of base.entries()) {
-    const k = topic(value)
-    const items = fixedByTopic.get(k) ?? []
-    items.push(value)
-    fixedByTopic.set(k, items)
-  }
-  const fixedConflict = (candidate: Entry) => {
-    const link = connective(candidate.value)
-    const topics = [topic(candidate.value)]
-    if (link) topics.push(digest(key(link.left)))
-    return topics.some(t => {
-      const fixed = fixedByTopic.get(t)
-      return !!fixed && incompatible(candidate.value, fixed).some(Boolean)
-    })
-  }
-  const groups = new Map<string, Row[]>()
-  for (const row of rows) {
-    const members = groups.get(row.topic) ?? []
-    members.push(row)
-    groups.set(row.topic, members)
-  }
-
-  // (B excludes A) can clash with (A implies B) despite being indexed
-  // under A. Join the two review groups only on a Lean-confirmed clash.
-  for (const row of rows) {
-    const value = entry(row.opinion).value
-    const link = connective(value)
-    if (!link) continue
-    const same = groups.get(row.topic)!
-    const reverse = groups.get(digest(key(link.left)))
-    if (!reverse || same === reverse) continue
-    const choices = reverse.map(r => entry(r.opinion).value).filter(v => connective(v))
-    if (!choices.length || !incompatible(value, choices).some(Boolean)) continue
-    same.push(...reverse)
-    for (const r of reverse) groups.set(r.topic, same)
-  }
-
-  const oldSpills = new Set(rows.filter(r => r.state === 'spilled'))
-  // A host may have replaced a read-only library between sessions.
-  for (const row of rows) {
-    if (row.state === 'active' && fixedConflict(entry(row.opinion))) {
-      transition(row, 'spilled', 'fixed_library')
-    }
-  }
-  // Only resolve spill sets that existed at the start of this round.
-  if (resolve) for (const group of new Set(groups.values())) {
-    const spill = group.filter(r => r.state === 'spilled')
-    if (spill.some(r => !oldSpills.has(r))) continue
-    if (!spill.length) continue
-    const index = decideAuthority(spill.map(({ issuer, priority, time }) => ({ issuer, priority, time })))
-    if (index === null && new Set(spill.map(r => r.opinion)).size > 1) {
-      blocked.push({ opinion: spill[0].opinion, reason: 'authority_tie' })
-      continue
-    }
-    const winner = spill[index ?? 0]
-    const candidate = entry(winner.opinion)
-    const before = context()
-    const problems = checkClosure(before.fork([candidate]), candidate.value)
-    if (problems.length || fixedConflict(candidate)) {
-      blocked.push({ opinion: winner.opinion, reason: 'still_conflicting', conflicts: problems })
-      continue
-    }
-    transition(winner, 'active')
-    // Restore compatible evidence too, e.g. a second route to the winning side.
-    for (const other of spill) {
-      if (other === winner) continue
-      const extra = entry(other.opinion)
-      const active = group.filter(r => r.state === 'active')
-      const clashes = incompatible(extra.value, active.map(r => entry(r.opinion).value)).some(Boolean)
-      if (clashes || fixedConflict(extra) || checkClosure(context().fork([extra]), extra.value).length)
-        transition(other, 'superseded', 'authority_or_time')
-      else transition(other, 'active')
-    }
-  }
-
-  const requests = new Set(include)
-  const pending = rows.filter(r => r.state === 'pending' && requests.has(r.opinion))
-  for (const next of pending) {
-    if (pending.some(r => r.opinion === next.opinion && r.issuer === next.issuer &&
-        r.priority === next.priority && r.time > next.time)) {
-      transition(next, 'superseded', 'newer_request')
-      continue
-    }
-    const candidate = entry(next.opinion)
-    const group = groups.get(next.topic)!
-    if (group.some(r => r.state === 'spilled')) {
-      if (next.forced) transition(next, 'spilled', 'pending_conflict')
-      else blocked.push({ opinion: next.opinion, reason: 'pending_conflict' })
-      continue
-    }
-    const active = group.filter(r => r.state === 'active')
-    const collisions = incompatible(candidate.value, active.map(r => entry(r.opinion).value))
-    const fixed = fixedConflict(candidate)
-    const problems = checkClosure(context().fork([candidate]), candidate.value)
-    if (!fixed && !collisions.some(Boolean) && !problems.length) {
-      transition(next, 'active')
-      continue
-    }
-    const reason = fixed ? 'fixed_library' : collisions.some(Boolean) ? 'direct_conflict' : 'inference_conflict'
-    blocked.push({ opinion: next.opinion, reason, conflicts: problems })
-    if (!next.forced) continue
-    for (const [i,r] of active.entries()) if (collisions[i]) transition(r, 'spilled', reason)
-    transition(next, 'spilled', reason)
-    // If the opposing conclusion was derived, withdraw only a private
-    // terminal step for this very target. Retry to detect alternative paths.
-    // Do not guess which unrelated upstream fact to retract.
-    const goal = connective(candidate.value)?.right ?? candidate.value
-    while (true) {
-      const current = context().fork([candidate])
-      const trial = current.verify(goal)
-      if (trial.status === 'incomplete') throw Error('无法完整复查冲突')
-      let last = trial.status === 'conflict' ? trial.negative?.steps.at(-1) : undefined
-      if (last === undefined) {
-        const mismatch = checkClosure(current, candidate.value)
-          .find(p => p.estimate !== undefined && key(p.goal) === key(goal))
-        if (!mismatch) break
-        last = mismatch.estimate === next.opinion ? mismatch.verification.positive?.steps.at(-1) : mismatch.estimate
-      }
-      const competing = group.filter(r => r.state === 'active' && r.opinion === last)
-      if (!competing.length) break
-      for (const r of competing) transition(r, 'spilled', 'inference_conflict')
-    }
-  }
-  const beliefs = context()
   const ordinary: { opinion: number; goal: Proposition }[] = []
-  for (const opinion of requests) {
-    if (rows.some(r => r.opinion === opinion)) continue
-    const { value } = entry(opinion)
-    if (connective(value)) {
-      blocked.push({ opinion, reason: 'rule_requires_authorization' })
-      continue
-    }
-    const verdict = beliefs.verify(value)
-    if (verdict.status !== 'supported' || !verdict.reliable) {
-      blocked.push({ opinion, reason: verdict.status === 'supported' ? 'unreliable' : verdict.status })
-      continue
-    }
-    if (verdict.estimateConflict) {
-      blocked.push({ opinion, reason: 'estimate_conflict' })
-      continue
-    }
-    const { confidence: _, ...goal } = value
-    ordinary.push({ opinion, goal })
+  const duplicates: { opinion:number; via:Entry['id']; removed:boolean }[] = []
+  const transition = (row: Row, state: Row['state'], reason: string | null = null,
+    group = state === 'active' ? topic(entry(row.opinion).value) : row.topic) => {
+    if (row.state === state && row.reason === reason) return
+    graph.db.prepare('UPDATE endorsements SET state=?, reason=?, topic=? WHERE reviewer=? AND opinion=?')
+      .run(state, reason, group, reviewer, row.opinion)
+    if (row.state !== state) changes.push({ opinion: row.opinion, state, reason })
+    if (state === 'active') active.add(row.opinion)
+    else active.delete(row.opinion)
+    row.state = state
+    row.topic = group
+    row.reason = reason
   }
-  return { beliefs, ordinary, changes, blocked }
+
+  // Only an explicit second step may alter the contested side. Simulate the
+  // withdrawal first, including alternate terminal rules. Never retract a
+  // shared antecedent to fix an unrelated downstream conclusion.
+  if (repair) {
+    const { opinion, side } = repair
+    const row = rows.get(opinion)
+    if (!row || !['fixed_library','direct_conflict','inference_conflict','estimate_conflict'].includes(row.reason ?? ''))
+      throw Error('只能修复此前已报告的冲突')
+    const candidate = entry(opinion)
+    const local = row.state === 'active'
+    const remove = new Set<number>()
+    if (local) remove.add(opinion)
+    let current = context(remove)
+    let issue = inspect(current, candidate)
+    const downstream = !issue && row.reason === 'inference_conflict' &&
+      checkClosure(current.withActive([candidate]), candidate.value).length > 0
+    if (!downstream && (!issue || issue.reason !== row.reason)) throw Error('冲突依据已变，请重新审查')
+    if (side === 'sql') {
+      if (local) throw Error('该冲突没有可撤销的 SQL 意见')
+      transition(row, 'superseded', 'sql_repair')
+    } else {
+      while (!local && issue && issue.reason !== 'duplicate') {
+        const last = issue.via.at(-1)
+        if (typeof last !== 'number' || !active.has(last) || remove.has(last) ||
+            (issue.reason !== 'direct_conflict' && topic(entry(last).value) !== row.topic)) break
+        remove.add(last)
+        current = context(remove)
+        issue = inspect(current, candidate)
+      }
+      if (!local && (!remove.size || (issue && issue.reason !== 'duplicate'))) {
+        blocked.push({ opinion, reason:issue?.reason ?? 'still_conflicting' })
+      } else {
+        // The actual set proven to conflict can include reversed endpoints
+        // or distinct terminal rules. Keep those rows in one review.
+        const group = digest('repair:' + opinion)
+        for (const id of remove) {
+          transition(rows.get(id)!, 'spilled', 'lean_repair', group)
+          requests.delete(id)
+        }
+        if (!local) transition(row, 'pending', 'awaiting_resolution', group)
+      }
+    }
+    requests.delete(opinion)
+  }
+
+  // A later include can select one alternative without host metadata.
+  // Automatic arbitration requires comparable grants for the entire group.
+  if (!repair && (resolve || requests.size)) {
+    const groups = new Map<string, Row[]>()
+    for (const row of rows.values()) {
+      if (row.state !== 'spilled' && row.reason !== 'awaiting_resolution') continue
+      const k = row.topic
+      const group = groups.get(k) ?? []
+      group.push(row)
+      groups.set(k, group)
+    }
+    for (const group of groups.values()) {
+      const selected = group.filter(row => requests.delete(row.opinion))
+      if (!resolve && !selected.length) continue
+      const grants = group.flatMap(row => row.grants.map(grant => ({ row, grant })))
+      const index = resolve && group.every(row => row.grants.length) ? decideAuthority(grants.map(g => g.grant)) : null
+      const winner = resolve ? (index === null ? undefined : grants[index].row)
+        : selected.length === 1 ? selected[0] : undefined
+      if (!winner) {
+        blocked.push({ opinion:group[0].opinion, reason:resolve ? 'authority_tie' : 'ambiguous_choice' })
+        continue
+      }
+      const candidate = entry(winner.opinion)
+      const now = context()
+      const problems = checkClosure(now.withActive([candidate]), candidate.value)
+      if (problems.length || inspect(now, candidate)) {
+        blocked.push({ opinion:winner.opinion, reason:'still_conflicting', conflicts:problems })
+        continue
+      }
+      transition(winner, 'active')
+      for (const other of group) {
+        if (other === winner) continue
+        const extra = entry(other.opinion)
+        const fresh = context()
+        if (inspect(fresh, extra) || checkClosure(fresh.withActive([extra]), extra.value).length)
+          transition(other, 'superseded', resolve ? 'authority_or_time' : 'reviewer_choice')
+        else transition(other, 'active')
+      }
+    }
+  }
+
+  for (const row of rows.values()) if (row.state === 'pending' && row.reason === 'duplicate') requests.add(row.opinion)
+  for (const opinion of requests) {
+    const row = rows.get(opinion)
+    if (!row || row.state === 'active' || row.state === 'superseded') continue
+    const candidate = entry(opinion)
+    const { value } = candidate
+    const now = context()
+    const issue = inspect(now, candidate)
+    if (issue?.reason === 'duplicate') {
+      const removed = graph.removeDuplicate(reviewer, opinion)
+      if (!removed) transition(row, 'superseded', 'duplicate')
+      duplicates.push({ opinion, via:issue.via[0], removed })
+      continue
+    }
+    // A stale cleanup hint must never nominate a new premise.
+    if (!include.includes(opinion)) {
+      transition(row, 'pending', issue?.reason ?? null)
+      continue
+    }
+    const proposed = now.withActive([candidate])
+    const problems = checkClosure(proposed, value)
+    if (issue || problems.length) {
+      const reason = issue?.reason ?? 'inference_conflict'
+      blocked.push({ opinion, reason, conflicts:problems })
+      transition(row, row.state, reason)
+      continue
+    }
+    // A result already obtainable from independent premises keeps its proof.
+    // Only a new P2 is needed to nominate P1 as a local prior.
+    const via = now.verify(value)
+    if (via.status === 'incomplete') throw Error('校验预算不足，未变更私人库')
+    if (!connective(value) && via.status === 'supported' && via.reliable) {
+      const { confidence: _, ...goal } = value
+      ordinary.push({ opinion, goal })
+      transition(row, 'superseded', 'proved')
+    } else transition(row, 'active')
+  }
+  return { beliefs:context(), ordinary, changes, blocked, duplicates }
 }

@@ -56,7 +56,7 @@ export function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string, 
   const active = beliefs.localIds()
   const selection = exportInputs ? new Set(exportInputs) : active
   for (const id of selection) {
-    if (!active.has(id)) throw Error('只能导出已生效的授权前提')
+    if (!active.has(id)) throw Error('只能导出已生效的私人前提')
     entries.push(`given "input_${id}" ${term(beliefs.entry(id).value)}`)
   }
   for (const b of saved(graph, beliefs, reviewer)) {

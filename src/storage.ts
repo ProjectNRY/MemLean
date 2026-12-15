@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { apply, entity, validate, relation, type Argument, type Proposition } from './index.js'
+import { apply, definition, entity, oppositeScores, validate, relation, type Argument, type Proposition } from './index.js'
 
 const schema = `
   CREATE TABLE IF NOT EXISTS entities (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, wiki TEXT);
   CREATE TABLE IF NOT EXISTS relations (id TEXT NOT NULL PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS propositions (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     subject_entity INTEGER REFERENCES entities(id),
     subject_prop INTEGER REFERENCES propositions(id) CHECK(subject_prop < id),
     relation_id TEXT NOT NULL REFERENCES relations(id),
@@ -25,18 +25,24 @@ const schema = `
   CREATE INDEX IF NOT EXISTS by_object ON propositions(object_entity);
   CREATE INDEX IF NOT EXISTS subject_ref ON propositions(subject_prop);
   CREATE INDEX IF NOT EXISTS object_ref ON propositions(object_prop);
+  CREATE INDEX IF NOT EXISTS by_relation ON propositions(relation_id);
+  CREATE INDEX IF NOT EXISTS by_opinion ON propositions(object_prop,subject_entity) WHERE negated=0;
+  CREATE INDEX IF NOT EXISTS by_wiki ON entities(id) WHERE wiki IS NOT NULL;
   CREATE TABLE IF NOT EXISTS embedding_vectors (
     namespace TEXT NOT NULL, dimensions INTEGER NOT NULL, body TEXT NOT NULL, vector BLOB NOT NULL,
     PRIMARY KEY(namespace, dimensions, body)
   );
   CREATE TABLE IF NOT EXISTS endorsements (
     reviewer TEXT NOT NULL, opinion INTEGER NOT NULL REFERENCES propositions(id),
-    issuer TEXT NOT NULL, priority INTEGER NOT NULL, time INTEGER NOT NULL,
-    forced INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','active','spilled','superseded')),
+    issuer TEXT, priority INTEGER, time INTEGER,
+    forced INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL CHECK(state IN ('pending','active','spilled','superseded')),
     topic TEXT NOT NULL, reason TEXT,
+    CHECK((issuer IS NULL)=(priority IS NULL) AND (issuer IS NULL)=(time IS NULL)),
     PRIMARY KEY(reviewer,opinion,issuer,time)
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS by_unattributed ON endorsements(reviewer,opinion) WHERE issuer IS NULL;
   CREATE INDEX IF NOT EXISTS by_endorsement ON endorsements(reviewer,state,topic);
+  CREATE INDEX IF NOT EXISTS endorsement_ref ON endorsements(opinion);
   CREATE TABLE IF NOT EXISTS proofs (
     reviewer TEXT NOT NULL, goal_id INTEGER NOT NULL REFERENCES propositions(id),
     opinion INTEGER NOT NULL REFERENCES propositions(id), key TEXT NOT NULL,
@@ -45,6 +51,9 @@ const schema = `
   CREATE TABLE IF NOT EXISTS library_origin (
     id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS by_proof ON proofs(reviewer,key);
+  CREATE INDEX IF NOT EXISTS proof_goal ON proofs(goal_id);
+  CREATE INDEX IF NOT EXISTS proof_ref ON proofs(opinion);
   INSERT OR IGNORE INTO library_origin VALUES(1,lower(hex(randomblob(16))));
   CREATE TABLE IF NOT EXISTS review_inputs (
     reviewer TEXT NOT NULL, proposition_id INTEGER NOT NULL REFERENCES propositions(id),
@@ -53,15 +62,16 @@ const schema = `
   CREATE TABLE IF NOT EXISTS review_progress (
     reviewer TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(reviewer, key)
   );
+  CREATE INDEX IF NOT EXISTS reading_ref ON review_inputs(proposition_id);
 `
 
 export function initialize(db: DatabaseSync) {
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON')
   const version = db.prepare('PRAGMA user_version').get()!.user_version
-  if (version !== 4 && (version !== 0 || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()))
+  if (version !== 5 && (version !== 0 || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()))
     throw Error('数据库格式不匹配，请为本开发版指定新的 MEMLEAN_DB')
   db.exec('PRAGMA journal_mode = WAL')
-  if (version === 0) db.exec('BEGIN IMMEDIATE;' + schema + 'PRAGMA user_version = 4; COMMIT')
+  if (version === 0) db.exec('BEGIN IMMEDIATE;' + schema + 'PRAGMA user_version = 5; COMMIT')
 }
 
 export function digest(key: string) {
@@ -139,6 +149,25 @@ export class Graph {
 
   get(id: number) { return this.build(id, 30).value }
 
+  clearCache() { this.nodes.clear() }
+
+  // Only collect an unreferenced SQL opinion. An event, quote, grant, reading
+  // or proof using the old ID pins it. Never delete the shared content.
+  removeDuplicate(reviewer: string, id: number) {
+    const marker = this.db.prepare(`DELETE FROM endorsements AS h WHERE reviewer=? AND opinion=?
+      AND issuer IS NULL AND state='pending'
+      AND NOT EXISTS (SELECT 1 FROM propositions WHERE subject_prop=h.opinion)
+      AND NOT EXISTS (SELECT 1 FROM propositions WHERE object_prop=h.opinion)
+      AND NOT EXISTS (SELECT 1 FROM endorsements x WHERE x.opinion=h.opinion AND x.rowid<>h.rowid)
+      AND NOT EXISTS (SELECT 1 FROM proofs WHERE goal_id=h.opinion)
+      AND NOT EXISTS (SELECT 1 FROM proofs WHERE opinion=h.opinion)
+      AND NOT EXISTS (SELECT 1 FROM review_inputs WHERE proposition_id=h.opinion)`).run(reviewer, id)
+    if (!marker.changes) return false
+    this.db.prepare('DELETE FROM propositions WHERE id=?').run(id)
+    this.nodes.delete(id)
+    return true
+  }
+
   // Descriptions belong to the entity. They never enter a proposition,
   // the native representation, or the identity of an existing term.
   setWiki(name: string, wiki: string | null) {
@@ -153,6 +182,22 @@ export class Graph {
   entityInfo(name: string) {
     const row = this.db.prepare('SELECT name, wiki FROM entities WHERE name = ?').get(name)
     return row ? { name: String(row.name), wiki: row.wiki as string | null } : null
+  }
+
+  // Keep both signs and every outer score. Match the prefix of triple_identity
+  // then follow the inverse object edge for one reviewer only.
+  opinions(reviewer: string, contents: Iterable<number>) {
+    const ids = new Set<number>()
+    const read = this.db.prepare(`SELECT a.id FROM propositions p
+      JOIN propositions c ON c.relation_id=p.relation_id
+        AND ifnull(c.subject_entity,0)=ifnull(p.subject_entity,0)
+        AND ifnull(c.subject_prop,0)=ifnull(p.subject_prop,0)
+        AND ifnull(c.object_entity,0)=ifnull(p.object_entity,0)
+        AND ifnull(c.object_prop,0)=ifnull(p.object_prop,0)
+      JOIN propositions a ON a.object_prop=c.id AND a.subject_entity=(SELECT id FROM entities WHERE name=?)
+      WHERE p.id=? AND a.negated=0`)
+    for (const id of contents) for (const row of read.iterate(reviewer, id)) ids.add(Number(row.id))
+    return ids
   }
 
   private endpoint(t: Term): [number | null, number | null] {
@@ -172,22 +217,57 @@ export class Graph {
     const [se, sp] = this.endpoint(left)
     const [oe, op] = this.endpoint(right)
     this.db.prepare('INSERT OR IGNORE INTO relations VALUES (?)').run(predicate)
-    const where = `relation_id = ? AND subject_entity IS ? AND subject_prop IS ?
-      AND object_entity IS ? AND object_prop IS ?`
+    // Match the leading expressions of triple_identity even with nullable endpoints.
+    const where = `relation_id = ? AND ifnull(subject_entity,0) = ? AND ifnull(subject_prop,0) = ?
+      AND ifnull(object_entity,0) = ? AND ifnull(object_prop,0) = ?`
     const rows = this.db.prepare('SELECT id,negated,confidence FROM propositions WHERE ' + where)
-      .all(predicate, se, sp, oe, op)
+      .all(predicate, se ?? 0, sp ?? 0, oe ?? 0, op ?? 0)
     const sign = Number(negated), score = confidence ?? null
     const same = rows.find(r => r.negated === sign && r.confidence === score)
     const warnings: string[] = []
     if (same) warnings.push('duplicate')
     if (rows.some(r => r.negated === sign && r.confidence !== score)) warnings.push('different_confidence')
-    if (rows.some(r => r.negated !== sign && r.confidence === score)) warnings.push('opposite')
-    else if (rows.some(r => r.negated !== sign)) warnings.push('opposite_with_different_confidence')
+    const opposite = rows.filter(r => r.negated !== sign)
+    const kinds = oppositeScores(predicate, confidence,
+      opposite.map(r => r.confidence === null ? undefined : Number(r.confidence)))
+    if (!same && kinds.includes('duplicate')) warnings.push('duplicate')
+    if (kinds.includes('probability_conflict')) warnings.push('conflict')
+    if (opposite.some((r, i) => kinds[i] !== 'duplicate' && r.confidence === score)) warnings.push('opposite')
+    else if (kinds.includes('opposite')) warnings.push('opposite_with_different_confidence')
     if (same) return { id: Number(same.id), stored: false, warnings }
     const insert = this.db.prepare(`INSERT INTO propositions
       (subject_entity,subject_prop,relation_id,object_entity,object_prop,negated,confidence)
       VALUES (?,?,?,?,?,?,?)`).run(se, sp, predicate, oe, op, sign, score)
     return { id: Number(insert.lastInsertRowid), stored: true, warnings }
+  }
+
+  // Compare direct opinions about the same body without expanding the quotation.
+  // Keep the original direction and row ID for attribution and later references.
+  opinionWarnings(id: number, predicate: string, content: number, confidence?: number) {
+    const relation = this.row(content).relation
+    const rows = this.db.prepare(`SELECT a.relation_id, a.confidence, c.negated, p.negated AS original
+      FROM propositions mine JOIN propositions p ON p.id=mine.object_prop
+      JOIN propositions c ON c.relation_id=p.relation_id
+        AND ifnull(c.subject_entity,0)=ifnull(p.subject_entity,0)
+        AND ifnull(c.subject_prop,0)=ifnull(p.subject_prop,0)
+        AND ifnull(c.object_entity,0)=ifnull(p.object_entity,0)
+        AND ifnull(c.object_prop,0)=ifnull(p.object_prop,0)
+      CROSS JOIN propositions a ON a.object_prop=c.id AND a.subject_entity=mine.subject_entity
+      WHERE mine.id=? AND a.negated=0 AND a.id<>mine.id AND NOT EXISTS (
+        SELECT 1 FROM endorsements h WHERE h.opinion=a.id AND h.state='superseded'
+      )`).all(id)
+    const oppose = definition(predicate).meaning === 'opposes'
+    const others = rows.flatMap(row => {
+      const meaning = definition(String(row.relation_id)).meaning
+      if (meaning !== 'agrees' && meaning !== 'opposes') return []
+      const ownNegative = Boolean(row.original) !== oppose
+      const otherNegative = Boolean(row.negated) !== (meaning === 'opposes')
+      if (ownNegative === otherNegative) return []
+      return [row.confidence === null ? undefined : Number(row.confidence)]
+    })
+    const kinds = oppositeScores(relation, confidence, others)
+    return [...(kinds.includes('duplicate') ? ['duplicate'] : []),
+      ...(kinds.includes('probability_conflict') ? ['conflict'] : [])]
   }
 
   intern(p: Proposition): number {

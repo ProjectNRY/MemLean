@@ -3,7 +3,7 @@ import type { Graph } from './storage.js'
 import { z } from 'zod'
 import type { Beliefs } from './beliefs.js'
 import { not, type Proposition } from './index.js'
-import type { Group } from './memory.js'
+import type { Group } from './catalog.js'
 
 export const reviewer = z.string().trim().min(1).max(128)
 const taskKey = z.string().regex(/^[0-9a-f]{32}$/)
@@ -14,6 +14,7 @@ export const cognize = z.strictObject({
   completed: z.array(taskKey).max(8).optional(),
   adopt: z.array(taskKey).max(8).optional(),
   include: z.array(z.int().positive()).max(8).optional(),
+  repair: z.strictObject({ opinion:z.int().positive(), side:z.enum(['sql','lean']) }).optional(),
   resolve: z.boolean().optional(),
   exportInputs: z.array(z.int().positive()).max(4096).optional(),
   exportLibrary: z.boolean().optional(),
@@ -49,10 +50,11 @@ function item(kind: string, a: Group, b?: Group) {
   return { key, kind, groups: records.map(r => r.id) }
 }
 
-export function nominations(groups: Group[]) {
+export function nominations(groups: Group[], reviewed = new Set<number>()) {
   const items = []
   for (const [i, current] of groups.entries()) {
-    if (current.variants.length > 1) {
+    if (current.variants.length > 1 && !current.complementary &&
+        !current.variants.some(v => reviewed.has(v.id))) {
       const signs = new Set(current.variants.map(v => v.negated))
       items.push(item(signs.size > 1 ? 'opposite' : 'different_confidence', current))
     }
@@ -69,19 +71,26 @@ export function nominations(groups: Group[]) {
 
 // Materialized theorems are always replayed against the *current* inputs.
 // A stale conclusion is never a seed, including while its proof is rebuilt.
-export function saved(graph: Graph, beliefs: Beliefs, reviewer: string, key?: string) {
+export function saved(graph: Graph, beliefs: Beliefs, reviewer: string, key?: string,
+  matches?: (goal:Proposition) => boolean, limit = Infinity) {
   const rows = graph.db.prepare(`SELECT key, goal_id FROM proofs WHERE reviewer = ?
-    AND reason IS NULL AND (? IS NULL OR key = ?) ORDER BY rowid DESC`).all(reviewer, key ?? null, key ?? null)
-  return rows.flatMap(row => {
-    const current = beliefs.certificate(graph.get(Number(row.goal_id)), true)
-    return current?.key === row.key && current.verification.reliable && current.verification.positive ? [current] : []
-  })
+    AND reason IS NULL ${key ? 'AND key = ?' : ''} ORDER BY rowid DESC`)
+  const results = []
+  for (const row of rows.iterate(reviewer, ...(key ? [key] : []))) {
+    const goal = graph.get(Number(row.goal_id))
+    if (matches && !matches(goal)) continue
+    const current = beliefs.certificate(goal, true)
+    if (current?.key === row.key && current.verification.reliable && current.verification.positive) results.push(current)
+    if (results.length >= limit) break
+  }
+  return results
 }
 
 export function review(
-  graph: Graph, groups: Group[], { reviewer, completed = [], adopt = [], limit = 5, resolve }: z.infer<typeof cognize>,
+  graph: Graph, groups: Group[], { reviewer, completed = [], adopt = [], limit = 5 }: z.infer<typeof cognize>,
   beliefs: Beliefs, describe: (p: Proposition) => object,
   ordinary: { opinion: number; goal: Proposition }[],
+  changed: boolean,
 ) {
   const { db } = graph
   const certificates = [...beliefs.targets.values()].flatMap(goal => {
@@ -96,9 +105,8 @@ export function review(
     WHERE proofs.key<>excluded.key OR proofs.reason IS NOT NULL`)
   const store = (goal: number, opinion: number, entry: NonNullable<ReturnType<Beliefs['certificate']>>) =>
     Number(upsert.run(reviewer, goal, opinion, entry.key, JSON.stringify(entry.sources)).changes)
-  const previous = db.prepare('SELECT * FROM proofs WHERE reviewer=?').all(reviewer)
+  const previous = changed ? db.prepare('SELECT * FROM proofs WHERE reviewer=?').all(reviewer) : []
   for (const row of previous) {
-    if (row.reason && !resolve) continue
     const goal = Number(row.goal_id), opinion = Number(row.opinion)
     const p = graph.get(goal)
     const current = beliefs.certificate(p, true)
@@ -127,7 +135,15 @@ export function review(
   }
   const derived = certificates.map(({ key, goal, verification }) =>
     ({ key, kind: 'belief', groups: [], goal: describe(goal), verification }))
-  const items = [...nominations(groups), ...derived]
+  // Once a reviewer is handling P2, compare its projected estimate through
+  // Lean. The [1] annotations on quoted P1s do not form a second dispute.
+  const reviewed = new Set<number>()
+  for (const row of db.prepare(`SELECT h.opinion,p.object_prop FROM endorsements h
+    JOIN propositions p ON p.id=h.opinion WHERE h.reviewer=?`).iterate(reviewer)) {
+    reviewed.add(Number(row.opinion))
+    reviewed.add(Number(row.object_prop))
+  }
+  const items = [...nominations(groups, reviewed), ...derived]
   const valid = new Set(items.map(i => i.key))
   const save = db.prepare('INSERT OR IGNORE INTO review_progress(reviewer, key) VALUES (?, ?)')
   let stored = 0
@@ -147,6 +163,6 @@ export function review(
   return {
     reviewer, stored, adopted, tasks, remaining: pending.length - tasks.length,
     proofChanges: changes, returned,
-    records: groups.filter(g => ids.has(g.id)).map(g => ({ id: g.id, ...g.candidate })),
+    records: groups.filter(g => ids.has(g.id)).map(g => ({ id: g.id, ...structuredClone(g.candidate) })),
   }
 }

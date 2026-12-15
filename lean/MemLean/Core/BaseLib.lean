@@ -25,14 +25,20 @@ def estimateConflict (p : Proposition) (result : Belief.Result) : Bool :=
 
 /-- Direct incompatibilities between two signed estimates or two conditional
     probabilities for the same rule. Reachable counterproofs need Belief.assess. -/
-def incompatible (p q : Proposition) : Bool :=
+def compareInputs (p q : Proposition) : Belief.Comparison := Id.run do
+  if p == q then return .duplicate
+  if let some result := Belief.compareOpposite p q then return result
   let a := logical p
   let b := logical q
-  if logical p.flip == b || logical q.flip == a || Belief.conflicts p q then true
-  else if a != b then false
-  else match p.score, q.score with
-    | some x, some y => x != y
-    | _, _ => false
+  if logical p.flip == b || logical q.flip == a || Belief.conflicts p q then return .conflict
+  if a == b then
+    if let some x := p.score then
+      if let some y := q.score then
+        if x != y then return .conflict
+  return .compatible
+
+def incompatible (p q : Proposition) : Bool :=
+  (compareInputs p q).incompatible
 
 structure Authority where
   issuer : String

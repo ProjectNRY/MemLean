@@ -26,15 +26,15 @@ function setup(t) {
   return { m, db, path, put, endorse, prove, consolidate }
 }
 
-test('a quote, a reading and a Wiki do not bootstrap a theorem, even across repeated consolidation', async t => {
+test('only the submitted P2 admits P1, with no grant required and no side effects on its source', async t => {
   const {m, db, consolidate} = setup(t)
   const input = { ...A, source:origin }
   const item = m.remember(input)
   const via = m.remember(quote(item.id,0.8)).id
   m.remember({ entity:'白卡', wiki:'Alice 持有白卡。' })
-  const denied = consolidate({ reading:[item.speech,via], include:[via] })
-  assert.equal(denied.blocked[0].reason,'unknown')
-  assert.equal(denied.library,undefined)
+  const preview = consolidate({ reading:[item.speech,via] })
+  assert.equal(preview.library,undefined)
+  assert.throws(() => consolidate({ include:[item.speech] }), /前提/)
   assert.throws(() => consolidate({ include:[via], priority:9, force:true }))
   assert.throws(() => m.authorize({reviewer,opinion:item.speech,issuer:'谁',priority:1,time:0}))
   const inspect = () => m.recall({query:'Alice',agent,goal:A})
@@ -45,6 +45,11 @@ test('a quote, a reading and a Wiki do not bootstrap a theorem, even across repe
     occurrence:item.occurrence, event:origin.event, when:['T0'],what:[origin.what],how:['口述'],speechConfidence:0.9 })
   const count = () => db.prepare('SELECT count(*) AS n FROM propositions').get().n
   const total = count()
+  const admitted = consolidate({include:[via]})
+  assert.equal(admitted.active,1)
+  assert.equal(admitted.library.entries,1)
+  assert.equal((await inspect()).verification.positive.confidence,0.8)
+  assert.deepEqual((await inspect()).evidence[0].issuers,[])
   for (let i=0;i<100;i++) {
     assert.equal(m.remember(input).stored,false)
     assert.equal(m.remember(quote(item.id,0.8)).id,via)
@@ -56,7 +61,76 @@ test('a quote, a reading and a Wiki do not bootstrap a theorem, even across repe
   assert.equal((await inspect()).sources.reports.length,2)
 })
 
-test('forced spill invalidates dependent proofs, preserves rules and unrelated terms, then resolves by time', async t => {
+test('an earlier SQL opinion waits for a relevant Recall, SQL repair preserves its source and the library', async t => {
+  const {m,path,put,consolidate} = setup(t)
+  const old = m.remember({...A,agent,negated:true,confidence:0.3,source:origin})
+  const via = put({...A,confidence:0.8})
+  const admitted = consolidate({include:[via]})
+  assert.deepEqual(admitted.pending,[])
+  const text = readFileSync(admitted.library.path,'utf8')
+  const repair = {opinion:old.id,side:'sql'}
+  assert.throws(()=>consolidate({repair}),/此前已报告/)
+  assert.equal((await m.recall({agent,query:'完全无关',goal:C})).findings,undefined)
+  assert.deepEqual(consolidate().pending,[])
+  const ask = () => m.recall({agent,goal:A,query:'完全无关',limit:1})
+  const report = await ask()
+  assert.deepEqual(report.findings,[{reviewer,opinion:old.id,reason:'direct_conflict',via:[via]}])
+  assert.equal(report.verification.positive.confidence,0.8)
+  assert.deepEqual((await ask()).findings, report.findings)
+  const another = new Memory(path)
+  try {
+    assert.equal(another.cognize({reviewer}).pending.length,1)
+    const done = another.cognize({reviewer,repair})
+    assert.deepEqual(done.pending,[])
+    assert.equal(done.library,undefined)
+    assert.equal(done.active,1)
+  } finally { another.close() }
+  assert.equal(readFileSync(admitted.library.path,'utf8'),text)
+  assert.equal((await ask()).findings,undefined)
+  assert.equal((await m.recall({query:'来源',goal:{ref:old.id}})).sources.reports[0].what[0],origin.what)
+})
+
+test('a duplicate retires the SQL copy only, even if older, and preserves referenced IDs', async t => {
+  const {m,db,put,consolidate} = setup(t)
+  const early = put({...A,negated:true,confidence:0.2})
+  const via = put({...A,confidence:0.8})
+  consolidate({include:[via]})
+  const report = await m.recall({agent,query:'白卡',goal:A})
+  assert.deepEqual(report.findings,[{reviewer,opinion:early,reason:'duplicate',via:[via]}])
+  assert.equal(m.query({id:early}).records.length,1)
+  const done = consolidate()
+  assert.deepEqual(done.duplicates,[{opinion:early,via,removed:true}])
+  assert.equal(done.tasks.some(t=>t.kind==='opposite'),false)
+  assert.equal(consolidate().tasks.some(t=>t.kind==='opposite'),false)
+  assert.equal(done.library,undefined)
+  assert.equal(m.query({id:early}).records.length,0)
+  assert.throws(()=>m.check({premises:[early],goal:A}),/不存在/)
+  const again = m.remember({...A,negated:true,confidence:0.2,agent,source:origin})
+  assert.ok(again.id>via)
+  assert.equal(again.findings[0].reason,'duplicate')
+  assert.deepEqual(consolidate().duplicates,[{opinion:again.id,via,removed:false}])
+  assert.equal(m.query({references:again.id}).records[0].id,again.speech)
+  assert.deepEqual(consolidate().duplicates,[])
+  assert.deepEqual((await m.recall({agent,query:'白卡',goal:A})).verification.positive.steps,[via])
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('the reviewer can choose after withdrawal without any grant or a second unresolved copy', async t => {
+  const {put,consolidate,prove} = setup(t)
+  const yes = put({...A,confidence:0.8})
+  consolidate({include:[yes]})
+  const no = put({...A,negated:true,confidence:0.3})
+  const spill = consolidate({repair:{opinion:no,side:'lean'}})
+  assert.deepEqual(spill.pending.map(p=>p.opinion),[yes,no])
+  assert.equal((await prove(A)).status,'unknown')
+  assert.equal(consolidate({resolve:true}).active,0)
+  const choice = consolidate({include:[no]})
+  assert.deepEqual(choice.pending,[])
+  assert.equal((await prove(A)).negative.confidence,0.3)
+  assert.deepEqual(consolidate().pending,[])
+})
+
+test('a probability conflict leaves the library intact until Lean repair, then resolves by time', async t => {
   const {m,db,path,put,endorse,prove,consolidate} = setup(t)
   const original = m.remember({...A,source:origin})
   const a = m.remember(quote(original.id,0.8)).id
@@ -83,13 +157,19 @@ test('forced spill invalidates dependent proofs, preserves rules and unrelated t
   }
   assert.equal(text(),first)
   assert.equal(rows(),n)
-  const denial = put({...A,negated:true,confidence:0.95})
+  const notice = m.remember({...A,agent,negated:true,confidence:0.3})
+  const denial = notice.id
+  assert.equal(notice.findings[0].reason,'direct_conflict')
+  assert.deepEqual(notice.findings[0].via,[a])
   endorse(denial,{ time:100 })
-  assert.equal(consolidate({include:[denial]}).blocked[0].reason,'direct_conflict')
-  assert.equal((await prove(A)).status,'supported')
-  endorse(denial,{ time:101, force:true })
-  const spill = consolidate({include:[denial],resolve:true})
-  assert.equal(spill.changes.filter(r => r.state==='spilled').length,2)
+  const report = consolidate({include:[denial],resolve:true})
+  assert.equal(report.blocked[0].reason,'direct_conflict')
+  assert.equal(report.library,undefined)
+  assert.deepEqual(report.changes,[])
+  assert.equal(text(),first)
+  assert.deepEqual((await prove(C)).positive.steps,[a,ab,bc])
+  const spill = consolidate({repair:{opinion:denial,side:'lean'}})
+  assert.deepEqual(spill.changes.filter(r => r.state==='spilled').map(r => r.opinion),[a])
   assert.equal(spill.returned.length,2)
   assert.equal(spill.library.entries,3)
   assert.doesNotMatch(text(),/theorem belief_/)
@@ -102,7 +182,7 @@ test('forced spill invalidates dependent proofs, preserves rules and unrelated t
   } finally { reader.close() }
   const resolved = consolidate({resolve:true})
   assert.equal(resolved.returned.length,2)
-  assert.equal((await prove(A)).negative.confidence,0.95)
+  assert.equal((await prove(A)).negative.confidence,0.3)
   assert.equal((await m.recall({agent,goal:A,query:'Alice'})).sources.reports[0].what[0],origin.what)
   assert.equal((await m.recall({agent:'其他人',goal:A,query:'Alice'})).verification.status,'unknown')
   assert.equal((await prove(C)).status,'unknown')
@@ -117,7 +197,8 @@ test('removing one source rebuilds an adopted proof along an independent path', 
   assert.deepEqual((await prove(B)).positive.steps,ids.slice(0,2))
   const other = put({...A,negated:true})
   endorse(other,{issuer:'乙',priority:1,time:99,force:true})
-  const out = consolidate({include:[other]})
+  assert.deepEqual(consolidate({include:[other]}).proofChanges,[])
+  const out = consolidate({repair:{opinion:other,side:'lean'}})
   assert.equal(out.proofChanges[0].reason,'rebuilt')
   assert.deepEqual((await prove(B)).positive.steps,ids.slice(2))
   assert.equal(consolidate({resolve:true}).returned.length,0)
@@ -158,7 +239,7 @@ test('ordinary acceptance verifies both the proof and the proposed probability, 
   assert.deepEqual(m.query({library:true,agent:'其他人'}).records,[])
 })
 
-test('forced opposition to a derived goal releases terminal steps and leaves shared antecedents intact', async t => {
+test('explicit Lean repair of a derived goal releases terminal steps and leaves shared antecedents intact', async t => {
   const {put,endorse,consolidate,prove} = setup(t)
   const inputs = [put(A),put({...B,when:A}),put(D),put({...B,when:D}),put({...C,when:A})]
   for (const id of inputs) endorse(id)
@@ -166,14 +247,14 @@ test('forced opposition to a derived goal releases terminal steps and leaves sha
   consolidate({adopt:[task.key]})
   const denial = put({...B,negated:true})
   endorse(denial,{issuer:'乙',priority:2,time:200,force:true})
-  const spill = consolidate({include:[denial]})
+  assert.deepEqual(consolidate({include:[denial]}).changes,[])
+  const spill = consolidate({repair:{opinion:denial,side:'lean'}})
   assert.deepEqual(spill.pending.map(x=>x.opinion),[inputs[1],inputs[3],denial])
   assert.equal(spill.returned[0].reason,'lost_support')
   assert.equal((await prove(B)).status,'unknown')
   assert.equal((await prove(C)).status,'supported')
   assert.equal(consolidate({resolve:true}).blocked[0].reason,'authority_tie')
   endorse(denial,{issuer:'丙',priority:3,time:99,force:true})
-  consolidate({include:[denial]})
   consolidate({resolve:true})
   assert.equal((await prove(B)).status,'refuted')
   assert.equal((await prove(C)).status,'supported')
@@ -216,7 +297,7 @@ test('authorized estimates cannot conceal an incompatible conditional derivation
   }
 })
 
-test('an earlier snapshot cannot revive its own opinions, a changed public premise causes a spill', async t => {
+test('a changed public premise is reported on contact and stays read-only through repair', async t => {
   const {path,put,endorse,consolidate} = setup(t)
   const a = put(A)
   endorse(a)
@@ -231,9 +312,13 @@ test('an earlier snapshot cannot revive its own opinions, a changed public premi
     process.env.MEMLEAN_BASELIB = lib
     const fresh = new Memory(path)
     try {
-      const result = fresh.cognize({reviewer,resolve:true})
+      assert.equal(fresh.cognize({reviewer,resolve:true}).active,1)
+      const conflict = await fresh.recall({agent,goal:A,query:'Alice'})
+      assert.equal(conflict.findings[0].reason,'fixed_library')
+      assert.equal(conflict.verification.status,'conflict')
+      const result = fresh.cognize({reviewer,repair:{opinion:a,side:'lean'}})
       assert.equal(result.active,0)
-      assert.equal(result.pending[0].reason,'fixed_library')
+      assert.equal(result.pending[0].reason,'lean_repair')
       assert.equal(result.library.entries,0)
       assert.equal((await fresh.recall({agent,goal:A,query:'Alice'})).verification.status,'refuted')
     } finally { fresh.close() }

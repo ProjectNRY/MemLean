@@ -32,7 +32,7 @@ try {
   const preview = await m.recall({ query:'白卡', agent, goal:card, reading:[via] })
   console.log('发言', { id, speech, occurrence, via, source:preview.sources.reports[0],
     current:preview.verification.status, hypothetical:preview.readingVerification.positive.confidence })
-  assert.equal(organize({include:[via]}).blocked[0].reason,'unknown')
+  assert.equal(organize({include:[via]}).active,1)
   const yes = m.remember({ ...enter, agent, when:card, confidence:0.9 }).id
   const no = m.remember({ ...enter, agent, when:{...card, negated:true}, confidence:0.1 }).id
   const include = [via,yes,no]
@@ -56,10 +56,13 @@ try {
   const extra = measure(library.path)
   console.table({initial:before, repeated100:after, distinct100:extra})
   assert.equal(extra.propositions-after.propositions,400)
-  const denied = m.remember({ ...card, negated:true, agent, confidence:0.95 }).id
+  const report = m.remember({ ...card, negated:true, agent, confidence:0.95 })
+  const denied = report.id
   grant(denied,4,true)
-  const spill = organize({include:[denied]})
-  console.log('强制冲突',spill.changes,spill.returned)
+  console.log('发现冲突',report.findings,organize({include:[denied]}).pending)
+  assert.equal((await recall(card)).verification.positive.confidence,0.8)
+  const spill = organize({repair:{opinion:denied,side:'lean'}})
+  console.log('选择修复私人库',spill.changes,spill.returned)
   assert.equal((await recall(card)).verification.status,'unknown')
   const settled = organize({ resolve:true })
   const current = await recall(card)

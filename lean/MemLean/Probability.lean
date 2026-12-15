@@ -11,6 +11,23 @@ def unknown : Bounds := ⟨⟨0, by decide⟩, ⟨1, by decide⟩⟩
 
 def point (p : Confidence) : Bounds := ⟨p, p⟩
 
+/-- Two reports of opposite polarity express the same estimate precisely
+    when their probabilities are complementary. Compare the decimal rationals. -/
+def complementary (p q : Confidence) : Bool := decide (p.val + q.val = 1)
+
+theorem complementary_iff (p q : Confidence) :
+    complementary p q = true ↔ q.val = 1 - p.val := by
+  rw [complementary, decide_eq_true_eq, Rat.add_comm]
+  constructor
+  · intro h
+    exact Rat.add_right_cancel p.val (h.trans Rat.sub_add_cancel.symm)
+  · intro h
+    rw [h, Rat.sub_add_cancel]
+
+theorem complementary_symm (p q : Confidence) :
+    complementary p q = complementary q p := by
+  simp only [complementary, Rat.add_comm p.val q.val]
+
 def Bounds.value? (b : Bounds) : Option Rat :=
   if b.lo == b.hi then some b.lo.val else none
 

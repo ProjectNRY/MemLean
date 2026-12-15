@@ -79,8 +79,8 @@ const logic = [
   [read, 'supported', true, 0.422, [19, 20, 21]],
   [x, 'unknown', false, null, []],
   [like, 'unknown', false, null, []],
-  [coffee, 'conflict', false, 0.8, [25]],
-  [suit, 'supported', false, null, [25, 27]],
+  [coffee, 'supported', true, 0.8, [25]],
+  [suit, 'supported', true, null, [25, 27]],
   [closed, 'refuted', true, 0.6, [28]],
   [opinion, 'supported', true, 0.35, [31]],
 ]
@@ -118,7 +118,6 @@ async function privateCycle() {
   const memory = new Memory(path)
   const readings = [19, 20, 21, 29, 30].map(i =>
     memory.remember(remember.parse({ ...facts[i - 1], agent: reviewer })).id)
-  for (const opinion of readings) memory.authorize({ reviewer, opinion, issuer: 'fixture', priority: 1, time: opinion })
   memory.cognize({ reviewer, include: readings })
   memory.close()
   const [root, enterId, readId, noCard, noEntry] = readings
@@ -273,9 +272,9 @@ const tasks = [
     const side = v.positive ?? v.negative
     const expected = [status, reliable, confidence, steps.map(i => ids[i])]
     const proof = isDeepStrictEqual([v.status, v.reliable, side?.confidence ?? null, side?.steps ?? []], expected)
-      && (goal !== suit || (isDeepStrictEqual(side?.blockers, [ids[26]]) && isDeepStrictEqual(side?.bounds, [0.56, 0.76])))
+      && (goal !== suit || (isDeepStrictEqual(side?.blockers, []) && isDeepStrictEqual(side?.bounds, [0.56, 0.76])))
       && (goal !== read || isDeepStrictEqual(side?.supplemental, [ids[29], ids[30]]))
-      && (goal !== coffee || isDeepStrictEqual(v.negative?.steps, [ids[26]]))
+      && (goal !== coffee || (v.negative === null && isDeepStrictEqual(v.duplicates, [ids[26]])))
     let correct = false
     try { correct = isDeepStrictEqual(JSON.parse(text.replace(/^```(?:json)?|```$/g, '')), expected) } catch {}
     scores.proof += Number(proof)

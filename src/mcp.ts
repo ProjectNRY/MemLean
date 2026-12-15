@@ -6,13 +6,13 @@ import { createMemLean } from './nacp.js'
 
 const { processor, tools, close } = createMemLean()
 const server = new McpServer({ name: 'memlean', version: metadata.version }, {
-  instructions: 'MemLean 负责形式化记忆。发言不自动产生赞同。Remember 只写数据库。Recall 用 agent 和 goal 独立核验，报告 sources 和 verification。readingVerification 与 Check 是假设推演。仅在用户要求整理时调用 Cognize。',
+  instructions: 'MemLean 负责形式化记忆。发言不自动产生赞同。Recall 用 agent 和 goal 独立核验，报告 sources 和 verification。Remember 和 Recall 在 findings 标出待复审的重复或冲突，保留生效信念。readingVerification 与 Check 是假设推演。仅在用户要求整理时调用 Cognize。',
 })
 
 for (const { name, description, inputSchema } of tools) {
-  const annotations = name === 'Remember' || name === 'Cognize'
-    ? { destructiveHint: false, idempotentHint: true, openWorldHint: false }
-    : { readOnlyHint: true, openWorldHint: name === 'Recall' }
+  const annotations = name === 'Query' || name === 'Check'
+    ? { readOnlyHint: true, openWorldHint: false }
+    : { destructiveHint:name === 'Cognize', idempotentHint:name !== 'Cognize', openWorldHint:name === 'Recall' }
   server.registerTool(name, { description, inputSchema, annotations }, (payload, { requestId }) =>
     new Promise<CallToolResult>(resolve => {
       processor.push({ target: name, payload, reqId: String(requestId) }, {

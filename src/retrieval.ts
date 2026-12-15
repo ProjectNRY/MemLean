@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { windowSize } from './cognize.js'
 import { associations, isAssociation, type Pair } from './associations.js'
 import { embed, embedQuery, vectorNamespace } from './models.js'
-import type { Group } from './memory.js'
+import { grams, type Group } from './catalog.js'
 import type { Argument } from './index.js'
 
 function dot(a: Float32Array, b: Float32Array) {
@@ -74,11 +74,6 @@ function pairs(groups: Group[], singles: Map<string, Float32Array>, reviewed: Re
   return paths
 }
 
-function grams(text: string) {
-  const chars = Array.from(text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''))
-  return new Set(chars.length < 2 ? chars : chars.slice(1).map((c, i) => chars[i] + c))
-}
-
 // Match the original question locally. No Wiki prose goes into model requests,
 // vector cache keys, Lean inputs or the category expansion mechanism.
 export function entityHints(db: DatabaseSync, query: string) {
@@ -127,10 +122,10 @@ type Retrieval = {
 export async function retrieve(db: DatabaseSync, all: Group[], query: string, limit: number, hops: number,
   hints: ReturnType<typeof entityHints>, reviewer?: string, reading = new Set<number>()): Promise<Retrieval> {
   const groups = all.filter(g => !isAssociation(g))
-  if (!groups.length) return { top: [] }
   const bonus = wikiRank(hints)
   const fallback = (warning: string) => ({ top: lexical(groups, query, limit, bonus), warnings: [warning] })
   if (!process.env.MEMLEAN_EMBEDDING_URL) return fallback('lexical_only')
+  if (!groups.length) return { top: [] }
   let target: Float32Array, singles: Map<string, Float32Array>
   try {
     target = (await embedQuery(query))[0]
