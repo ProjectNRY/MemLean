@@ -8,14 +8,24 @@ import { Memory } from '../dist/memory.js'
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'memlean-graph-'))
-  t.after(() => rmSync(dir, { force: true, recursive: true }))
+  const handles = new Set()
+  function track(handle) {
+    handles.add(handle)
+    return handle
+  }
+  function close(handle) {
+    handle.close()
+    handles.delete(handle)
+  }
   const prev = process.env.MEMLEAN_IMPORTS
   delete process.env.MEMLEAN_IMPORTS
   t.after(() => {
     if (prev === undefined) delete process.env.MEMLEAN_IMPORTS
     else process.env.MEMLEAN_IMPORTS = prev
+    for (const handle of handles) handle.close()
+    rmSync(dir, { force: true, recursive: true, maxRetries: 3 })
   })
-  return { dir, path: join(dir, 'writer.sqlite') }
+  return { dir, path: join(dir, 'writer.sqlite'), track, close }
 }
 
 const A = { relation: '持有', args: ['小林', '白卡'] }
@@ -34,12 +44,10 @@ function approve(m, ids) {
 }
 
 test('event lookup, Wiki disambiguation and scoped recall share no implicit premises', async t => {
-  const { path } = fixture(t)
-  const m = new Memory(path)
-  t.after(() => m.close())
-  const db = new DatabaseSync(path)
+  const { path, track } = fixture(t)
+  const m = track(new Memory(path))
+  const db = track(new DatabaseSync(path))
   db.exec("INSERT INTO entities(id,name) VALUES (23,'Alice')")
-  t.after(() => db.close())
   const put = (relation, a, b) => m.remember({ relation, args: [a, b] }).id
   const event = { entity: 'E0', wiki: 'Alice 购买电脑事件' }
   assert.equal(m.remember(event).stored, true)
@@ -87,9 +95,8 @@ test('event lookup, Wiki disambiguation and scoped recall share no implicit prem
 })
 
 test('paper table 1: expand either endpoint, count occurrences, reuse four rows', (t) => {
-  const { path } = fixture(t)
-  const m = new Memory(path)
-  t.after(() => m.close())
+  const { path, track } = fixture(t)
+  const m = track(new Memory(path))
   const q = m.remember(op('Nyirusu', p, 0.8)).id
   const s = m.remember(op('AgentB', p, 0.35)).id
   const id = m.remember({ relation: '关联', args: [ref(q), ref(s)] }).id
@@ -102,8 +109,7 @@ test('paper table 1: expand either endpoint, count occurrences, reuse four rows'
   assert.deepEqual(at(2).args[1].args[1], p)
   assert.deepEqual(m.remember(p), { id: 1, stored: false, warnings: ['duplicate'] })
   assert.equal(m.remember(op('AgentB', ref(1), 0.35)).id, s)
-  const db = new DatabaseSync(path)
-  t.after(() => db.close())
+  const db = track(new DatabaseSync(path))
   for (const table of ['entities', 'propositions']) assert.equal(count(db, table), 4)
   assert.equal(count(db, 'relations'), 3)
   const sql = readFileSync(new URL('../paper/Example.sql', import.meta.url), 'utf8')
@@ -154,9 +160,8 @@ test('bounded queries remain usable on a deeply shared graph', async (t) => {
 })
 
 test('one-layer readings preserve attribution, negatives, and independent contexts', async (t) => {
-  const { path } = fixture(t)
-  const m = new Memory(path)
-  t.after(() => m.close())
+  const { path, track } = fixture(t)
+  const m = track(new Memory(path))
   const q = m.remember(op('Nyirusu', p, 0.8)).id
   const s = m.remember(op('AgentB', p, 0.35)).id
   const w = m.remember(op('AgentC', p, 0.9)).id
@@ -193,8 +198,8 @@ test('one-layer readings preserve attribution, negatives, and independent contex
 })
 
 test('Lean imports preserve the owner and selected interface without its source database', async (t) => {
-  const { path, dir } = fixture(t)
-  const w = new Memory(path)
+  const { path, dir, track, close } = fixture(t)
+  const w = track(new Memory(path))
   const reading = [
     { ...A, confidence: 0.8 },
     { ...B, when: A, confidence: 0.9 },
@@ -207,11 +212,10 @@ test('Lean imports preserve the owner and selected interface without its source 
   assert.match(source, /theorem belief_/)
   assert.doesNotMatch(source, /\bsorry\b|\baxiom\b/)
   assert.equal(library.entries, 2)
-  w.close()
+  close(w)
   rmSync(path)
   process.env.MEMLEAN_IMPORTS = library.path
-  const r = new Memory(join(dir, 'empty.sqlite'))
-  t.after(() => r.close())
+  const r = track(new Memory(join(dir, 'empty.sqlite')))
   assert.deepEqual(r.query({}).records, [])
   assert.deepEqual(r.query({ library: true }).records, [])
   const prefix = 'lib:' + library.module + ':'
@@ -239,8 +243,8 @@ test('Lean imports preserve the owner and selected interface without its source 
 })
 
 test('quoted nodes, negative theorems and interval priors survive two Lean imports', async (t) => {
-  const { path, dir } = fixture(t)
-  const w = new Memory(path)
+  const { path, dir, track, close } = fixture(t)
+  const w = track(new Memory(path))
   const reading = [
     { ...A, confidence: 0.8 },
     { ...B, when: A, negated: true, confidence: 0.9 },
@@ -248,10 +252,9 @@ test('quoted nodes, negative theorems and interval priors survive two Lean impor
   ].map((x) => w.remember({ ...x, agent }).id)
   const task = approve(w, reading).tasks.find((t) => t.goal?.relation === B.relation)
   const { library } = w.cognize({ ...review, adopt: [task.key], exportInputs: [reading[2]] })
-  w.close()
+  close(w)
   process.env.MEMLEAN_IMPORTS = library.path
-  const next = new Memory(join(dir, 'next.sqlite'))
-  t.after(() => next.close())
+  const next = track(new Memory(join(dir, 'next.sqlite')))
   const b = (await next.recall({ agent, goal: B, query: '北馆' })).verification
   assert.equal(b.status, 'refuted')
   assert.deepEqual(b.negative.bounds, [0.72, 0.92])

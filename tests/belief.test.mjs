@@ -58,16 +58,23 @@ test('the scored view preserves quotations and propagates conflict warnings', ()
   assert.equal(assess([not(p), implies(not(p), not(q))], q).status, 'refuted')
 })
 
-async function connect(t, env = {}) {
+function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), 'memlean-lean-'))
-  const db = join(dir, 'test.sqlite')
-  t.after(() => rmSync(dir, { force: true, recursive: true }))
+  const clients = []
+  t.after(async () => {
+    await Promise.all(clients.map(client => client.close()))
+    rmSync(dir, { force: true, recursive: true, maxRetries: 3 })
+  })
+  return { db: join(dir, 'test.sqlite'), clients }
+}
+
+async function connect(t, env = {}, { db, clients } = workspace(t)) {
   const client = new Client({ name: 'memlean-lean-test', version: '1' })
+  clients.push(client)
   await client.connect(new StdioClientTransport({
     command: process.execPath, args: ['dist/mcp.js'],
     env: { MEMLEAN_DB: db, MEMLEAN_BASELIB: '', MEMLEAN_EMBEDDING_URL: '', MEMLEAN_DECISION_URL: '', ...env },
   }))
-  t.after(() => client.close())
   const call = async (name, args) => {
     const result = await client.callTool({ name, arguments: args })
     if (result.isError) throw Error(result.content[0].text)
@@ -284,9 +291,7 @@ test('private beliefs persist by reviewer, replay original axioms, and go stale'
 })
 
 test('gateway selects configured models, isolates vector caches and keeps Jev separate from proof', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'memlean-vectors-'))
-  const db = join(root, 'mock.sqlite')
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const shared = workspace(t)
   const requests = []
   let dimensions = 3
   let answer = { choice: 'B', probabilities: { A: 0.01, B: 0.98, none: 0.01 } }
@@ -313,9 +318,9 @@ test('gateway selects configured models, isolates vector caches and keeps Jev se
   t.after(() => server.close())
   const base = 'http://127.0.0.1:' + server.address().port
   const open = model => connect(t, {
-    MEMLEAN_DB: db, MEMLEAN_MODEL_KEY: 'synthetic', MEMLEAN_EMBEDDING_URL: base + '/v1/',
+    MEMLEAN_MODEL_KEY: 'synthetic', MEMLEAN_EMBEDDING_URL: base + '/v1/',
     MEMLEAN_EMBEDDING_MODEL: model, MEMLEAN_DECISION_URL: base, MEMLEAN_DECISION_MODEL: 'jev-1.13',
-  })
+  }, shared)
   const client = await open('text-embedding-3-small')
   await client('Remember', { ...A, confidence: 0.4 })
   await client('Remember', { relation: '持有', args: ['小张', '绿卡'], confidence: 0.3 })

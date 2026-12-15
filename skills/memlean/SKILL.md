@@ -181,6 +181,8 @@ MCP 提供五个工具。只有宿主可登记授权元数据。收纳后保留 
 
 对 Agent 说「记住，小林喜欢苹果」，然后在新会话中问「小林喜欢什么？」
 
+请保留 `dist` 中配套的 Lean 运行库。Windows 上将 `memlean.dll` 与包内其余四个 DLL 放在同一目录，Linux 上将 `memlean.so` 与 `libleanshared.so` 放在同一目录。
+
 从源码构建时，安装[指定版本的 Lean](../../lean-toolchain)，依次运行 `npm ci` 和 `npm run build`，再从第 2 步开始。使用公共 Lean 模块、导出私人库或运行演示时，需要在包目录里能执行 `lean --version` 并得到 4.36.0。
 
 **试跑一轮**。在构建目录或解压目录执行 `npm run demo`。[示例](../../examples/iterate.mjs) 只用临时库和合成数据，展示发言、假设、正式收纳、重复 100 轮、报告冲突、明确选择外溢及复审。退出时清除临时数据。不需要模型密钥。

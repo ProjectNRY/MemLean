@@ -31,5 +31,5 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "MemLean $GITHUB_REF_NAME" \
-            --notes "适用于 Windows x64、Linux glibc 和 macOS 15 及以上。每个包包含动态库、C 头文件、MCP 服务和 Skill。解压后按 skills/memlean/SKILL.md 配置。Linux 请将 memlean.so 与 libleanshared.so 放在同一目录。" \
+            --notes "适用于 Windows x64、Linux glibc 和 macOS 15 及以上。每个包包含动态库、C 头文件、MCP 服务和 Skill。解压后按 skills/memlean/SKILL.md 配置。Windows 请将 dist 中的所有 DLL 保留在同一目录，Linux 请将 memlean.so 与 libleanshared.so 放在同一目录。" \
             "${files[@]}" SHA256SUMS
