@@ -3,10 +3,11 @@ import { basename, delimiter, dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { apply, bind, check, entity, quantify, readOpinion, relation, definition, validate, type Pattern,
+import { adjective, apply, bind, bindRelation, check, entity, quantify, readOpinion, relation, definition, type Pattern, type RelationPattern, type Argument,
   type Prior, type Proposition } from './index.js'
 import { activeIds, authorize, encounter, grant, ledger, manage } from './lifecycle.js'
-import { provenance, recordSource, source, wikiText } from './provenance.js'
+import { attachOriginal, provenance, recordSource, source, wikiText } from './provenance.js'
+import { Relations, information } from './relations.js'
 import { Beliefs, evaluate, key, mapEvidence, type Entry } from './beliefs.js'
 import { choose } from './models.js'
 import { cognize, review, reviewer, saved, savedBelief } from './cognize.js'
@@ -14,11 +15,14 @@ import { isAssociation, isAttitude } from './associations.js'
 import { Graph, initialize, relationFilter, type Term } from './storage.js'
 import { builtInBase, builtInCommon, importModule, localProgram, programName, writeModule, type LocalProgram } from './private.js'
 import { Catalog, describe } from './catalog.js'
-import { entityHints, findRelations, retrieve } from './retrieval.js'
+import { entityHints, findRelations, predictionEmbeddings, retrieve } from './retrieval.js'
 
 export type { Group } from './catalog.js'
 
-const name = z.string().min(1).max(128).regex(/^[^\p{Cc}]+$/u)
+
+// JSON Schema patterns cannot carry JavaScript's Unicode flag. Validate
+// control characters locally so model gateways can read the tool schema.
+const name = z.string().min(1).max(128).refine(s=>!/\p{Cc}/u.test(s),'名称不能含控制字符')
 const fields = {
   relation: name,
   confidence: z.number().min(0).max(1).optional().describe('本层作为前提的概率，省略取 1。显式 0 保留，不按语气猜数值'),
@@ -26,7 +30,8 @@ const fields = {
 }
 const recordId = z.union([z.int().positive(), z.string().regex(/^lib:[a-zA-Z0-9_-]{1,64}:[a-zA-Z0-9_-]{1,64}$/)])
 const reference = z.strictObject({ ref: recordId })
-const pair = <T extends z.ZodType>(t: T) => z.array(t).length(2).transform(a => [a[0], a[1]] as [z.output<T>, z.output<T>])
+const pair = <T extends z.ZodType>(t: T) => z.array(t).length(2,'args 只填 [主语,宾语] 两项，谓语单独填 relation')
+  .transform(a => [a[0], a[1]] as [z.output<T>, z.output<T>])
 type Ref = z.infer<typeof reference>
 type TermInput = string | Ref | Inline
 type Inline = z.infer<z.ZodObject<typeof fields>> & { args: [TermInput, TermInput] }
@@ -37,26 +42,80 @@ const literal = z.strictObject({
   ...fields, args: pair(z.union([name, reference, quoted])),
 })
 const target = z.union([reference, literal])
+const direct = z.strictObject({
+  subject: name.describe('完整被描述者，保留所属短语'),
+  adjective: name.describe('性质本身，不含程度词'),
+  degree: name.optional(),
+})
+const original = z.strictObject({name, wiki:wikiText})
 const statement = literal.extend({
   source: source.optional().describe('仅在有明确发言人和发言事件时填写'),
-  when: target.optional(),
+  original: original.optional().describe('已知原文实体名和逐字正文，直接关联根命题'),
+  when: target.optional().describe('仅作条件命题的简写 A 蕴含 本句。日期或时段请写 (完整命题,限定,时点)'),
   agent: reviewer.optional().describe('简写会额外加一层“认为”。单纯记内容、已有显式态度时省略'),
 })
-const article = z.strictObject({
-  entity: name,
-  wiki: wikiText.nullable(),
+const trait = direct.extend({original:original.optional()})
+const article = z.strictObject({ entity:name, wiki:wikiText.nullable() })
+
+// Local names exist only within one ordered write. They are never Terms in
+// Lean and cannot be used as identifiers in a later request.
+const local = z.strictObject({local:name.describe('同批前面一条命题的 key')})
+type BatchTerm = string | Ref | z.infer<typeof local> | BatchInline
+type BatchInline = Omit<Inline,'args'> & {args:[BatchTerm,BatchTerm]}
+const batchQuote: z.ZodType<BatchInline> = z.lazy(() => batchLiteral)
+const batchLiteral = z.strictObject({...fields, args:pair(z.union([name,reference,local,batchQuote]))})
+const itemKey = name.optional().describe('可选批内名称，供后面的 {"local":"名称"} 引用')
+const batchStatement = statement.extend({
+  ...batchLiteral.shape,
+  when:z.union([reference,local,batchLiteral],{error:'when 只接受条件命题。时间请写 {"relation":"限定","args":[原命题,"日期"]}'})
+    .optional().describe('仅表示条件命题，日期请用限定'),
+  key:itemKey,
 })
-// MCP requires an object schema. Each write must still match exactly one form.
-export const remember = z.strictObject({ ...statement.shape, ...article.shape }).partial()
-  .refine(v => v.entity === undefined && v.wiki === undefined
-    ? v.relation !== undefined && v.args !== undefined
-    : v.entity !== undefined && v.wiki !== undefined && Object.keys(v).length === 2,
-  '请提供 relation 和 args，或单独提供 entity 和 wiki')
+const batchTrait = trait.extend({key:itemKey})
+const writeItem = z.strictObject({...batchStatement.shape,...batchTrait.shape,...article.shape}).partial()
+  .transform((v,ctx)=>{
+    const schema = v.entity!==undefined || v.wiki!==undefined ? article :
+      v.adjective!==undefined ? batchTrait : batchStatement
+    const parsed = schema.safeParse(v)
+    if (parsed.success) return parsed.data
+    ctx.addIssue({code:'custom',message:'每项填写 relation 和 args、subject 和 adjective 或 entity 和 wiki。不要混合写法'})
+    return z.NEVER
+  })
+type WriteItem = z.infer<typeof writeItem>
+const batchOnly = (input:object) => Object.keys(input).every(k=>k==='items')
+// Each MCP tool exposes one object schema. Keep a single request distinct
+// from a batch, including when the single request has only optional fields.
+export const remember = z.strictObject({...statement.shape,...trait.shape,...article.shape}).partial()
+  .extend({items:z.array(writeItem).min(1).optional().describe('多条判断放在同一事务，按顺序写入。可混合三元组、形容词判断和 Wiki')})
+  .refine(v => v.items ? batchOnly(v) : v.entity !== undefined || v.wiki !== undefined ? article.safeParse(v).success :
+    v.adjective !== undefined ? trait.safeParse(v).success : statement.safeParse(v).success,
+    '选择一种写法。relation 与 args、subject 与 adjective、entity 与 wiki 或单独传 items')
+const draftTerm = z.union([name,reference,quoted])
+const predictionFields = z.strictObject({
+  subject: draftTerm.describe('被描述的完整主体，可以是实体、嵌套命题或引用'),
+  object: draftTerm.optional().describe('完整宾语。形容词判断改填 adjective'),
+  relation: name.optional().describe('已选谓语。省略时推荐适合两端的已有关系'),
+  adjective: direct.shape.adjective.optional(), degree:direct.shape.degree,
+  text: z.string().trim().min(1).max(512).optional().describe('可选原句，仅帮助模型选关系，不解析或保存'),
+  agent: reviewer.optional().describe('只选择私人库，不生成态度'),
+  negated: fields.negated.optional(), confidence: fields.confidence.optional(),
+  limit: z.int().min(1).max(8).optional(),
+})
+const prediction = predictionFields.refine(v => v.adjective === undefined ? v.object !== undefined && v.degree === undefined :
+  typeof v.subject === 'string' && v.object === undefined && v.relation === undefined &&
+  v.negated === undefined && v.confidence === undefined, '请提供主宾两端，或单独提供主体和形容词')
+export const predict = predictionFields.partial()
+  .extend({items:z.array(predictionFields).min(1).optional().describe('同一轮待补谓语的判断放在一起，每项独立给出主宾和可选原句')})
+  .refine(v=>v.items ? batchOnly(v) : prediction.safeParse(v).success,
+    '提供一组主宾、主体与形容词，或单独传 items')
 const endpoint = z.union([name, reference])
 const variable = z.strictObject({ var: name.describe('要查的位置，如 Who、What、Where。变量名只用作返回值的键') })
 const pattern = z.strictObject({
   relation: name, negated: z.boolean().optional(), args: pair(z.union([endpoint, variable])),
 })
+const lookup = z.union([pattern, pattern.extend({
+  relation:variable.describe('查两端之间已记录的谓语'), args:pair(endpoint),
+})])
 type QueryPattern = z.infer<typeof pattern>
 export const verify = z.strictObject({
   premises: z.array(z.union([recordId, savedBelief])),
@@ -65,22 +124,27 @@ export const verify = z.strictObject({
 })
 export const recall = z.strictObject({
   query: z.string().trim().min(1).max(400),
-  pattern: pattern.optional().describe('填空用 pattern。变量写成 {"var":"Who"}。只问填空时省略 goal'),
+  pattern: lookup.optional().describe('填空用 pattern。变量写成 {"var":"Who"}。只问填空时省略 goal'),
   goal: target.optional().describe('核验一条完整命题或 ref。不能包含变量'),
-  relations: z.boolean().optional().describe('只查关系名、别名和用法。仅搭配 query 和 limit'),
+  relations: z.boolean().optional().describe('只查关系名、别名和用法。可搭配 agent 和 limit'),
   limit: z.int().min(1).max(8).optional(), hops: z.int().min(1).max(2).optional(),
   agent: reviewer.optional().describe('仅在需要某个主体的私人信念或假设时填写'),
   reading: z.array(z.int().positive()).max(4096).optional(),
 })
-export const query = z.strictObject({
+const queryItem = z.strictObject({
   id: recordId.optional(), library: z.boolean().optional(), agent: reviewer.optional(),
-  pattern: pattern.optional(), references: z.int().positive().optional(),
+  pattern: lookup.optional(), references: z.int().positive().optional(),
   entity: name.optional(), relation: name.optional(), depth: z.int().min(0).max(64).optional(),
   afterId: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional(),
 })
+export const query = queryItem.extend({
+  items:z.array(queryItem).min(1).optional().describe('批量精确查找。各项独立分页，按输入顺序返回'),
+}).refine(v=>!v.items || batchOnly(v),'批量查询请将全部条件放入 items 各项中')
 
+const slot=(a:Argument) => a.kind === 'Entity' ? 'Entity' as const : 'Proposition' as const
 type Input = z.infer<typeof statement>
 type Finding = NonNullable<ReturnType<typeof encounter>>
+const message = (error: unknown) => error instanceof Error ? error.message : String(error)
 
 export class Memory {
   private readonly db: DatabaseSync
@@ -88,7 +152,9 @@ export class Memory {
   private catalog = new Catalog()
   private dataVersion?: number
   private readonly contexts = new Map<string | undefined, Beliefs>()
+  private readonly librarySenses = new Map<string, Set<string>>()
   private readonly libraries = new Map<string, { value: Proposition; prior?: Prior; owner: string; shared: boolean }>()
+  private readonly books = new Map<string | undefined, Relations>()
   private readonly programs = new Map<string, LocalProgram>()
   private common?: ReturnType<typeof importModule>['catalog']
   private readonly privateCatalogs = new Map<string, NonNullable<ReturnType<typeof importModule>['catalog']>>()
@@ -101,11 +167,27 @@ export class Memory {
       this.graph = new Graph(this.db)
       const register = ({owner, entries, catalog}: ReturnType<typeof importModule>, shared: boolean) => {
         if (shared) this.common = catalog
-        else if (catalog) this.privateCatalogs.set(owner, catalog)
+        else if (catalog) {
+          const old=this.privateCatalogs.get(owner)
+          this.privateCatalogs.set(owner, old ? {
+            ...catalog, module:old.module + ',' + catalog.module, propositions:old.propositions+catalog.propositions,
+            declarations:[...old.declarations,...catalog.declarations],
+            relations:[...new Set([...old.relations,...catalog.relations])],
+            entities:[...new Set([...old.entities,...catalog.entities])],
+          } : catalog)
+        }
         for (const { id, value, prior } of entries) {
           recordId.parse(id)
           if (this.libraries.has(id)) throw Error('重复的库编号 ' + id)
           this.libraries.set(id, { value, prior, owner, shared })
+          if (!value.negated && value.relation.id === '消歧') {
+            const [l,r] = value.args
+            if (l.kind !== 'Entity' || r.kind !== 'Entity') continue
+            const key = JSON.stringify([shared ? null : owner, l.id])
+            const targets = this.librarySenses.get(key) ?? new Set<string>()
+            targets.add(r.id)
+            this.librarySenses.set(key, targets)
+          }
         }
       }
       if (process.env.MEMLEAN_COMMONLIB !== '0') register(builtInCommon(), true)
@@ -117,6 +199,21 @@ export class Memory {
           throw Error('禁止把本库导出的私人快照作为自己的独立前提')
         register(importModule(file), false)
       }
+      // Reject ambiguous declarations before serving any requests.
+      this.relations()
+      for (const owner of this.privateCatalogs.keys()) this.relations(owner)
+      // A private proof may use a signature supplied by another loaded
+      // module. Never silently reinterpret a compiled premise as an alias.
+      const checkTerm = (book:Relations, term:Argument):void => {
+        if (term.kind === 'Entity') return
+        const [l,r] = term.args
+        const id = book.validate(term.relation.id,slot(l),slot(r))
+        if (id !== term.relation.id) throw Error('库中请使用标准关系名 ' + id)
+        checkTerm(book,l)
+        checkTerm(book,r)
+      }
+      for (const {value,owner,shared} of this.libraries.values())
+        if (!shared) checkTerm(this.relations(owner),value)
     } catch (err) {
       this.db.close()
       throw err
@@ -124,6 +221,16 @@ export class Memory {
   }
 
   close() { this.db.close() }
+
+  private relations(agent?: string) {
+    const owner=agent && this.privateCatalogs.has(agent) ? agent : undefined
+    let book=this.books.get(owner)
+    if (!book) {
+      book=new Relations(this.common,owner ? this.privateCatalogs.get(owner) : undefined)
+      this.books.set(owner,book)
+    }
+    return book
+  }
 
   private invalidate() {
     this.contexts.clear()
@@ -150,7 +257,8 @@ export class Memory {
     if ('ref' in arg) return typeof arg.ref === 'string'
       ? this.lib(arg.ref, agent).value : this.graph.get(arg.ref)
     const term = (v: Input['args'][number]) => typeof v === 'string' ? entity(v) : this.resolve(v, agent)
-    return apply(relation(arg.relation), [term(arg.args[0]), term(arg.args[1])], arg.confidence, arg.negated)
+    const a=term(arg.args[0]), b=term(arg.args[1])
+    return apply(relation(this.relations(agent).validate(arg.relation,slot(a),slot(b))), [a,b], arg.confidence, arg.negated)
   }
 
   private template(input: QueryPattern, agent?: string) {
@@ -159,17 +267,27 @@ export class Memory {
     if (vars.size !== 1) throw Error('查询需要一个变量名，可在两端重复使用')
     // Check known endpoints before the SQL filter. An impossible query is
     // different from a well-formed query with no witnesses.
-    const d = definition(q.relation)
+    const d = this.relations(agent).get(q.relation)
     const [left, right] = q.args
     const sort = (v: QueryPattern['args'][number]) =>
       typeof v === 'string' ? 'Entity' : 'ref' in v ? 'Proposition' : undefined
     const l = sort(left), r = sort(right)
     const shared = !l && !r && d.subject !== 'Either' ? d.subject : undefined
-    const predicate = validate(q.relation, l ?? d.subject, r ?? shared ?? d.object)
+    const predicate = this.relations(agent).validate(q.relation, l ?? d.subject, r ?? shared ?? d.object)
     const term = (v: QueryPattern['args'][number]) =>
       typeof v === 'string' ? entity(v) : 'ref' in v ? this.resolve(v, agent) : null
     const wire: Pattern = { relation:predicate, negated:!!q.negated, args:[term(left), term(right)] }
     return { name: [...vars][0], wire }
+  }
+
+  private lookupTemplate(q: z.infer<typeof lookup>, agent?: string) {
+    if (typeof q.relation === 'string') return this.template({...q,relation:q.relation},agent)
+    const term = (value: unknown) => {
+      const t = endpoint.parse(value)
+      return typeof t === 'string' ? entity(t) : this.resolve(t,agent)
+    }
+    const wire: RelationPattern = {relation:null,negated:!!q.negated,args:[term(q.args[0]),term(q.args[1])]}
+    return {name:q.relation.var,wire}
   }
 
   private read(id: number, agent: string): Entry | undefined {
@@ -298,63 +416,131 @@ export class Memory {
     }
   }
 
-  remember(input: Input): ReturnType<Graph['put']> & Partial<ReturnType<typeof recordSource>> &
-    { findings?:Finding[]; normalizedRelations?: { from: string; to: string }[] }
-  remember(input: z.infer<typeof article>): ReturnType<Graph['setWiki']>
-  remember(input: z.infer<typeof remember>): ReturnType<Graph['put']> | ReturnType<Graph['setWiki']>
-  remember(input: z.infer<typeof remember>) {
-    if (input.entity !== undefined || input.wiki !== undefined) {
-      const { entity, wiki } = article.parse(input)
-      return this.graph.setWiki(entity, wiki)
+  // Read outgoing sense edges one level at a time. A label remains usable
+  // even if it is itself an alternative under another label.
+  private senses(label: string, agent?: string) {
+    const names = new Set(this.librarySenses.get(JSON.stringify([null,label])))
+    if (agent) for (const name of this.librarySenses.get(JSON.stringify([agent,label])) ?? []) names.add(name)
+    const rel = relationFilter('消歧')
+    const rows = this.db.prepare(`SELECT e.name FROM propositions p JOIN entities e ON e.id=p.object_entity
+      WHERE p.subject_entity=(SELECT id FROM entities WHERE name=?) AND p.relation_id ${rel.sql}
+      GROUP BY p.object_entity HAVING max(p.negated)=0 ORDER BY min(p.id)`)
+    for (const row of rows.iterate(label,...rel.names)) names.add(String(row.name))
+    names.delete(label)
+    return Array.from(names)
+  }
+
+  /** No writes, including findings, cache entries and entity allocations. */
+  predict(input: {items:z.input<typeof prediction>[]}): ReturnType<Memory['predictMany']>
+  predict(input: z.input<typeof prediction>): ReturnType<Memory['predictOne']>
+  predict(input: z.input<typeof predict>): ReturnType<Memory['predictOne']> | ReturnType<Memory['predictMany']>
+  async predict(input: z.input<typeof predict>) {
+    this.sync()
+    const v=predict.parse(input)
+    return v.items ? this.predictMany(v.items) : this.predictOne(prediction.parse(v))
+  }
+
+  protected async predictMany(items: z.infer<typeof prediction>[]) {
+    const encode = predictionEmbeddings()
+    const results = []
+    // Bound concurrent model work without imposing a limit on input length.
+    for (let i=0; i<items.length; i+=8) {
+      const group=await Promise.allSettled(items.slice(i,i+8).map(async v=>{
+        const parsed = prediction.safeParse(v)
+        if (!parsed.success) throw Error(parsed.error.issues[0].message)
+        return this.predictOne(parsed.data,encode)
+      }))
+      for (const row of group) {
+        if (row.status==='rejected') {
+          results.push({status:'invalid' as const,stored:false as const,error:message(row.reason)})
+          continue
+        }
+        // Avoid repeating five full declarations for every selected predicate.
+        const {candidates,...result}=row.value
+        results.push(candidates && result.status!=='suggested' ? {...result,candidates} : result)
+      }
     }
-    const parsed = statement.parse(input)
+    return {results}
+  }
+
+  protected async predictOne(v: z.infer<typeof prediction>, encode?: ReturnType<typeof predictionEmbeddings>) {
+    const book=this.relations(v.agent)
+    const labels=new Set<string>()
+    const visit=(arg: Argument): void => {
+      if (arg.kind === 'Entity') labels.add(arg.id)
+      else arg.args.forEach(visit)
+    }
+    const term=(value: TermInput) => typeof value === 'string' ? entity(value) : this.resolve(value,v.agent)
+    const left=term(v.subject), right=term(v.object ?? v.adjective!)
+    visit(left)
+    visit(right)
+    const senses=Array.from(labels,label=>({ label, choices:this.senses(label,v.agent) })).filter(s=>s.choices.length)
+    const warnings:string[]=[]
+    const preview = (value: Proposition) => {
+      const existing = this.graph.inspect(value)
+      warnings.push(...existing.warnings)
+      const verification = this.context(v.agent).verify(value)
+      return { draft:describe(value), ...(existing.id && {existingId:existing.id}), verification }
+    }
+    const base={stored:false as const,warnings,...(senses.length && {senses})}
+    if (v.adjective) {
+      const value=adjective(v.subject as string,v.adjective,v.degree)
+      return {...base, status:senses.length ? 'needs_review':'ready',
+        predicate:information(book.get(value.relation.id)), ...preview(value)}
+    }
+    const fill=(id:string) => apply(relation(book.validate(id,slot(left),slot(right))),[left,right],
+      v.confidence,v.negated)
+    const ends={left:slot(left),right:slot(right),
+      subject:left.kind==='Entity' ? left.id : undefined, object:right.kind==='Entity' ? right.id : undefined}
+    if (v.relation) {
+      const d=book.get(v.relation)
+      const isNew=d.source === 'local' && !this.db.prepare('SELECT 1 FROM relations WHERE id=?').get(d.id)
+      const value=fill(d.id)
+      const alternatives=isNew && v.text ? await findRelations(this.db,v.text,v.limit ?? 5,book,ends,encode) : undefined
+      warnings.push(...(alternatives?.warnings ?? []))
+      return {...base, status:senses.length ? 'needs_review':isNew ? 'new':'ready',
+        ...(alternatives && {candidates:alternatives.relations, reason:'新关系。请先核对已有关系能否表达原意。'}),
+        predicate:information(d), ...preview(value)}
+    }
+    const query=v.text ?? [ends.subject,ends.object].filter(Boolean).join(' ')
+    const found=await findRelations(this.db,query,v.limit ?? 5,book,ends,encode)
+    warnings.push(...(found.warnings ?? []))
+    const candidates=found.relations
+    let selected:number|null=null
+    if (!senses.length && candidates.length && v.text && process.env.MEMLEAN_DECISION_URL) {
+      try {
+        selected=await choose(v.text,candidates.map(c=>JSON.stringify({
+          relation:c.relation, args:[v.subject,v.object], negated:v.negated, usage:c.usage,
+        })), 'relation')
+      } catch { warnings.push('decision_unavailable') }
+    }
+    if (selected===null) return {...base, status:'needs_review',candidates,args:[v.subject,v.object],
+      reason:senses.length ? '先核对完整实体及义项' : '核对候选和原句。新动作可直接用动作词作 relation，args 只放主语和宾语。'}
+    const predicate=candidates[selected]
+    return {...base, status:'suggested',candidates,predicate,...preview(fill(predicate.relation))}
+  }
+
+  remember(input: z.infer<typeof trait>): ReturnType<Graph['put']> & {originalLink?:number}
+  remember(input: Input): ReturnType<Graph['put']> & Partial<ReturnType<typeof recordSource>> &
+    { findings?:Finding[]; normalizedRelations?: { from: string; to: string }[]; originalLink?:number }
+  remember(input: z.infer<typeof article>): ReturnType<Graph['setWiki']>
+  remember(input: {items:WriteItem[]}): {results:ReturnType<Memory['write']>[]}
+  remember(input: z.infer<typeof remember>): ReturnType<Memory['write']> | {results:ReturnType<Memory['write']>[]}
+  remember(input: z.infer<typeof remember>) {
+    const request = remember.parse(input)
     this.db.exec('BEGIN IMMEDIATE')
     try {
       this.sync()
-      const renamed = new Map<string, string>()
-      const standard = (name: string) => {
-        const { id } = definition(name)
-        if (id !== name) renamed.set(name, id)
-        return id
-      }
-      // Insert directly from IDs, without walking or serializing a referenced subtree.
-      const put = (v: Input | Ref): number => {
-        if ('ref' in v) return typeof v.ref === 'number'
-          ? this.graph.row(v.ref).id : this.graph.intern(this.lib(v.ref, parsed.agent).value)
-        const [l, r] = v.args.map(t => typeof t === 'string' ? t : put(t))
-        return this.graph.put(l, standard(v.relation), r, v.negated, v.confidence).id
-      }
-      let [l, r]: Term[] = parsed.args.map(t => typeof t === 'string' ? t : put(t))
-      let predicate = standard(parsed.relation), sign = parsed.negated, c = parsed.confidence ?? 1
-      if (parsed.when) {
-        const left = put(parsed.when)
-        r = this.graph.put(l, predicate, r, sign).id
-        l = left
-        predicate = '蕴含'
-        sign = false
-      }
-      if (parsed.agent) {
-        const rule = !sign && ['implies','requires'].includes(definition(predicate).meaning)
-        // A rule carries its conditional probability. Otherwise c belongs
-        // to the outer opinion, with the quoted content at unit weight.
-        r = this.graph.put(l, predicate, r, sign, rule ? c : 1).id
-        l = parsed.agent
-        predicate = '认为'
-        sign = false
-        if (rule) c = 1
-      }
-      const result = this.graph.put(l, predicate, r, sign, c)
-      let findings: Finding[] = []
-      if (!sign && typeof l === 'string' && typeof r === 'number' && isAttitude(predicate)) {
-        const projected = this.graph.opinionWarnings(result.id, predicate, r, c)
-        findings = this.findings(l, this.context(l), [result.id], result.warnings)
-        result.warnings = [...new Set([...result.warnings, ...projected,
-          ...findings.map(f => f.reason === 'duplicate' ? 'duplicate' : 'conflict')])]
-      }
-      const origin = parsed.source && recordSource(this.graph, result.id, parsed.source)
+      const locals = new Map<string,number>()
+      const result = request.items ? {results:request.items.map((item,index) => {
+        try {
+          return this.write(item,locals)
+        } catch (error) {
+          throw Error(`items[${index}] 写入失败，已回滚整批。 ${message(error)}`,{cause:error})
+        }
+      })} : this.write(writeItem.parse(request),locals)
       this.db.exec('COMMIT')
-      return { ...result, ...origin, ...(findings.length && { findings }),
-        ...(renamed.size && { normalizedRelations: Array.from(renamed, ([from, to]) => ({ from, to })) }) }
+      return result
     } catch (error) {
       this.db.exec('ROLLBACK')
       this.invalidate()
@@ -362,12 +548,93 @@ export class Memory {
     }
   }
 
-  query({ id, library, entity, relation, references, agent, pattern, depth = 6, afterId = 0, limit = 12 }: z.infer<typeof query>) {
+  protected write(item: WriteItem, locals: Map<string,number>) {
+    if ('entity' in item) return this.graph.setWiki(item.entity,item.wiki)
+    if (item.key && locals.has(item.key)) throw Error('批内名称重复 ' + item.key)
+    const parsed = 'adjective' in item
+      ? {...literal.parse(describe(adjective(item.subject,item.adjective,item.degree))),original:item.original}
+      : item
+    const result = this.store(parsed,locals)
+    if (item.key) locals.set(item.key,result.id)
+    return {...result,...(item.key && {key:item.key})}
+  }
+
+  private store(parsed: Extract<WriteItem,{relation:string}>, locals: Map<string,number>) {
+    const renamed = new Map<string, string>()
+    const standard = (name: string, left:Term, right:Term) => {
+      const id = this.relations(parsed.agent).validate(name,typeof left === 'string' ? 'Entity':'Proposition',
+        typeof right === 'string' ? 'Entity':'Proposition')
+      if (id !== name) renamed.set(name, id)
+      return id
+    }
+    // Insert directly from IDs, without walking or serializing a referenced subtree.
+    const put = (v: Exclude<BatchTerm,string>): number => {
+      if ('local' in v) {
+        const id = locals.get(v.local)
+        if (id === undefined) throw Error('找不到同批前置命题 ' + v.local)
+        return id
+      }
+      if ('ref' in v) return typeof v.ref === 'number'
+        ? this.graph.row(v.ref).id : this.graph.intern(this.lib(v.ref, parsed.agent).value)
+      const [l, r] = v.args.map(t => typeof t === 'string' ? t : put(t))
+      return this.graph.put(l, standard(v.relation,l,r), r, v.negated, v.confidence).id
+    }
+    let [l, r]: Term[] = parsed.args.map(t => typeof t === 'string' ? t : put(t))
+    let predicate = standard(parsed.relation,l,r), sign = parsed.negated, c = parsed.confidence ?? 1
+    if (parsed.when) {
+      const left = put(parsed.when)
+      r = this.graph.put(l, predicate, r, sign).id
+      l = left
+      predicate = '蕴含'
+      sign = false
+    }
+    if (parsed.agent) {
+      const rule = !sign && ['implies','requires'].includes(definition(predicate).meaning)
+      // A rule carries its conditional probability. Otherwise c belongs
+      // to the outer opinion, with the quoted content at unit weight.
+      r = this.graph.put(l, predicate, r, sign, rule ? c : 1).id
+      l = parsed.agent
+      predicate = '认为'
+      sign = false
+      if (rule) c = 1
+    }
+    const result = this.graph.put(l, predicate, r, sign, c)
+    let findings: Finding[] = []
+    if (!sign && typeof l === 'string' && typeof r === 'number' && isAttitude(predicate)) {
+      const projected = this.graph.opinionWarnings(result.id, predicate, r, c)
+      findings = this.findings(l, this.context(l), [result.id], result.warnings)
+      result.warnings = [...new Set([...result.warnings, ...projected,
+        ...findings.map(f => f.reason === 'duplicate' ? 'duplicate' : 'conflict')])]
+    }
+    const origin = parsed.source && recordSource(this.graph, result.id, parsed.source)
+    const { original } = parsed
+    const originalLink = original && attachOriginal(this.graph, result.id, original.name, original.wiki)
+    return { ...result, ...origin, ...(originalLink && { originalLink }), ...(findings.length && { findings }),
+      ...(renamed.size && { normalizedRelations: Array.from(renamed, ([from, to]) => ({ from, to })) }) }
+  }
+
+  query(input: {items:z.infer<typeof queryItem>[]}): {results:(ReturnType<Memory['queryOne']>|{error:string})[]}
+  query(input: z.infer<typeof queryItem> & {items?:never}): ReturnType<Memory['queryOne']>
+  query(input: z.infer<typeof query>): ReturnType<Memory['queryOne']> | {results:(ReturnType<Memory['queryOne']>|{error:string})[]}
+  query(input: z.infer<typeof query>) {
+    const request = query.parse(input)
     this.sync()
-    if (relation !== undefined) relation = definition(relation).id
-    const template = pattern && this.template(pattern, agent)
+    if (!request.items) return this.queryOne(request)
+    return {results:request.items.map(item=>{
+      try { return this.queryOne(item) }
+      catch (error) { return {error:message(error)} }
+    })}
+  }
+
+  protected queryOne({ id, library, entity, relation, references, agent, pattern, depth = 6, afterId = 0, limit = 12 }: z.infer<typeof queryItem>) {
+    if (relation !== undefined) relation = this.relations(agent).get(relation).id
+    const template = pattern && this.lookupTemplate(pattern, agent)
     const match = (p: Proposition) => {
       if (!template) return {}
+      if (template.wire.relation === null) {
+        const r = bindRelation(template.wire,p)
+        return r === null ? null : {binding:{[template.name]:r}}
+      }
       const x = bind(template.wire, p)
       if (!x) return null
       return { binding: { [template.name]: x.kind === 'Entity' ? x.id : describe(x) } }
@@ -393,7 +660,7 @@ export class Memory {
       }
       const matches = rows.flatMap(({ ref, value }) => {
         if (relation && value.relation.id !== relation) return []
-        if (template && value.relation.id !== template.wire.relation) return []
+        if (template?.wire.relation && value.relation.id !== template.wire.relation) return []
         if (entity && !value.args.some(a => a.kind === 'Entity' && a.id === entity)) return []
         const binding = match(value)
         return binding ? [{ ...ref, ...describe(value), ...binding }] : []
@@ -422,7 +689,7 @@ export class Memory {
     if (references !== undefined) either('prop', references)
     if (entity !== undefined) either('entity', Number(this.db.prepare('SELECT id FROM entities WHERE name=?').get(entity)?.id ?? 0))
     if (template) {
-      byRelation(template.wire.relation)
+      if (template.wire.relation !== null) byRelation(template.wire.relation)
       conditions.push('negated = ?')
       values.push(Number(template.wire.negated))
       for (const [i,t] of pattern!.args.entries()) {
@@ -449,7 +716,13 @@ export class Memory {
       }
       records.push({ ...this.graph.expand(current, depth), ...binding })
     }
-    return { ...(entity !== undefined && { entityInfo: this.graph.entityInfo(entity) }), records, nextAfterId }
+    if (entity === undefined) return { records, nextAfterId }
+    const info = this.graph.entityInfo(entity)
+    const senses = this.senses(entity, agent)
+    // Synthesize the navigation section on read. Stored Wiki text, especially
+    // a verbatim source, must never be rewritten when another sense appears.
+    const entityInfo = senses.length ? { name:entity, wiki:info?.wiki ?? '可指 ' + senses.join('、'), senses } : info
+    return { entityInfo, records, nextAfterId }
   }
 
   cognize(input: z.infer<typeof cognize>) {
@@ -502,9 +775,9 @@ export class Memory {
   recall(input: z.infer<typeof recall>): ReturnType<typeof findRelations> | ReturnType<Memory['recallMemory']>
   async recall(input: z.infer<typeof recall>) {
     if (input.relations) {
-      if (Object.keys(input).some(k => !['query','limit','relations'].includes(k)))
-        throw TypeError('查关系只需要 query、relations 和可选的 limit')
-      return findRelations(this.db, input.query, input.limit ?? 3, this.common?.relations)
+      if (Object.keys(input).some(k => !['query','limit','relations','agent'].includes(k)))
+        throw TypeError('查关系只需要 query、relations 和可选的 limit、agent')
+      return findRelations(this.db, input.query, input.limit ?? 3, this.relations(input.agent))
     }
     return this.recallMemory(input)
   }
@@ -595,7 +868,10 @@ export class Memory {
       const p = this.graph.row(Number(id))
       return matches(value) ? [{ via: id, content: p.right, confidence: p.confidence }] : []
     }).slice(0, limit)
+    const requested = target?.relation.id ?? (typeof pattern?.relation==='string' ? pattern.relation : undefined)
+    const declared = requested && this.relations(scope).get(requested)
     const result = { candidates,
+      ...(declared && (declared.suggestions?.length || declared.related?.length) && { predicate:information(declared) }),
       ...(matched && { matches: matched.records, nextAfterId: matched.nextAfterId }),
       ...(priorMatches && { libraryMatches: priorMatches.records, nextLibraryAfterId: priorMatches.nextAfterId }),
       ...(scope && { agent: scope, readings }), ...(verification && { verification, sources }),

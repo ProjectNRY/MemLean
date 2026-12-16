@@ -223,15 +223,24 @@ export class Graph {
     return [Number(this.db.prepare('SELECT id FROM entities WHERE name = ?').get(t)!.id), null]
   }
 
-  put(left: Term, predicate: string, right: Term, negated = false, score = 1) {
-    predicate = validate(predicate, typeof left === 'number' ? 'Proposition' : 'Entity',
-      typeof right === 'number' ? 'Proposition' : 'Entity')
-    // Endpoint roles are declared in BaseLib. Intern the ordinary category
-    // triple once even if several statements refer to the same event or text.
-    const category = definition(predicate).objectCategory
-    if (category && typeof right === 'string') this.put(right, '类别', category)
-    const [se, sp] = this.endpoint(left)
-    const [oe, op] = this.endpoint(right)
+  // A read-only lookup follows the same canonical keys and warning rules as put.
+  inspect(p: Proposition): { id?:number; warnings:string[] } {
+    const address = (a:Argument): [number|null,number|null] | undefined => {
+      if (a.kind === 'Apply') {
+        const id=this.inspect(a).id
+        return id === undefined ? undefined : [null,id]
+      }
+      const existing=this.db.prepare('SELECT id FROM entities WHERE name=?').get(a.id)
+      return existing ? [Number(existing.id),null] : undefined
+    }
+    const l=address(p.args[0]), r=address(p.args[1])
+    if (!l || !r) return {warnings:[]}
+    const {same,warnings}=this.compare(...l,...r,p.relation.id,p.negated,p.confidence)
+    return { ...(same && {id:Number(same.id)}), warnings }
+  }
+
+  private compare(se:number|null,sp:number|null,oe:number|null,op:number|null,
+    predicate:string,negated:boolean,score:number) {
     // Match the leading expressions of triple_identity even with nullable endpoints.
     const { sql, names } = relationFilter(predicate)
     const where = `relation_id ${sql} AND ifnull(subject_entity,0) = ? AND ifnull(subject_prop,0) = ?
@@ -249,6 +258,20 @@ export class Graph {
     if (kinds.includes('probability_conflict')) warnings.push('conflict')
     if (opposite.some((r, i) => kinds[i] !== 'duplicate' && r.confidence === score)) warnings.push('opposite')
     else if (kinds.includes('opposite')) warnings.push('opposite_with_different_confidence')
+    return {same,warnings}
+  }
+
+  put(left: Term, predicate: string, right: Term, negated = false, score = 1) {
+    predicate = validate(predicate, typeof left === 'number' ? 'Proposition' : 'Entity',
+      typeof right === 'number' ? 'Proposition' : 'Entity')
+    // Endpoint roles are declared in BaseLib. Intern the ordinary category
+    // triple once even if several statements refer to the same event or text.
+    const category = definition(predicate).objectCategory
+    if (category && typeof right === 'string') this.put(right, '类别', category)
+    const [se, sp] = this.endpoint(left)
+    const [oe, op] = this.endpoint(right)
+    const {same,warnings} = this.compare(se,sp,oe,op,predicate,negated,score)
+    const sign = Number(negated)
     if (same) return { id: Number(same.id), stored: false, warnings }
     this.db.prepare('INSERT OR IGNORE INTO relations VALUES (?)').run(predicate)
     const insert = this.db.prepare(`INSERT INTO propositions

@@ -15,8 +15,8 @@ export type Proposition = {
   readonly confidence: number
 }
 
-type Slot = 'Entity' | 'Proposition' | 'Either'
-type Definition = { id: string; aliases: readonly string[]; subject: Slot; object: Slot; objectCategory?: string; meaning: string; gloss: string }
+export type Slot = 'Entity' | 'Proposition' | 'Either'
+export type Definition = { id: string; aliases: readonly string[]; subject: Slot; object: Slot; objectCategory?: string; meaning: string; gloss: string }
 const definitions = new Map<string, Readonly<Definition>>()
 let entries: readonly Readonly<Definition>[] | undefined
 
@@ -34,7 +34,11 @@ export function vocabulary() {
   return entries ??= Object.freeze(invoke<Definition[]>(encode({ vocabulary: true })).map(cacheDefinition))
 }
 
+export type Suggestion = { relation: string; prompt: string }
+export type Declaration = Definition & { suggestions: Suggestion[]; related: string[] }
+
 export type LibraryData = {
+  declarations?: Declaration[]
   owner: string
   entities?: string[]
   relations?: string[]
@@ -48,6 +52,12 @@ export function baseLibrary() {
 /** Read the same CommonLib that was compiled with this native bridge. */
 export function commonLibrary() {
   return invoke<LibraryData>(encode({ common: true }))
+}
+
+/** The caller supplies the complete subject and trait. Lean constructs the two layers. */
+export function adjective(subject: string, adjective: string, degree?: string) {
+  return canonical(invoke<Proposition>(encode({subject:identifier(subject), adjective:identifier(adjective),
+    degree:degree === undefined ? undefined : identifier(degree)})))
 }
 
 export function definition(id: string) {
@@ -112,6 +122,11 @@ export function equivalent(left: Proposition, right: Proposition) {
 }
 
 export type Pattern = { relation: string; args: [Argument | null, Argument | null]; negated: boolean }
+export type RelationPattern = { relation: null; args: [Argument, Argument]; negated: boolean }
+
+export function bindRelation(pattern: RelationPattern, record: Proposition): string | null {
+  return invoke<string | null>(encode({ match: pattern, record }))
+}
 
 export function bind(pattern: Pattern, record: Proposition): Argument | null {
   return invoke<Argument | null>(encode({ match: pattern, record }))
@@ -205,6 +220,7 @@ export function check(premises: readonly Proposition[], goal: Proposition): Answ
 }
 
 export interface EvidencePath {
+  distribution?: {status:'optimal'; exact:[string,string]} | {status:'infeasible'|'budget'}
   /** First the source, then the rules in order. Zero-based premise indices. */
   steps: number[]
   /** Longest chain of rule applications. Input premises have depth zero. */
@@ -220,6 +236,7 @@ export interface Assessment extends SearchStatus {
   duplicates?: number[]
   reliable: boolean
   estimateConflict?: true
+  probabilityConflict?: true
   membership?: { item: string; category: string }
   positive: EvidencePath | null
   negative: EvidencePath | null

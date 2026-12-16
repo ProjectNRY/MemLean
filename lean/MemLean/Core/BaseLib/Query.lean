@@ -32,6 +32,30 @@ theorem Pattern.bind_fill (q : Pattern) (x : Term) (c : Confidence)
   rcases q with ⟨_ | l, r, _ | o, n⟩ <;>
     simp [bind, fill, Proposition.withScore] at *
 
+/-- A predicate hole binds a Relation. Both endpoints remain fixed Terms. -/
+structure RelationPattern where
+  left : Term
+  right : Term
+  negative : Bool
+
+def RelationPattern.fill (q : RelationPattern) (r : Relation) : Proposition :=
+  .triple q.left r q.right Confidence.one q.negative
+
+def RelationPattern.bind (q : RelationPattern) (p : Proposition) : Option Relation :=
+  let .triple _ r _ _ _ := p
+  if q.fill r = p.withScore Confidence.one then some r else none
+
+theorem RelationPattern.sound (q : RelationPattern) (p : Proposition) (r : Relation)
+    (h : q.bind p = some r) : q.fill r = p.withScore Confidence.one := by
+  cases p
+  simp [bind] at h
+  obtain ⟨eq, rfl⟩ := h
+  exact eq
+
+theorem RelationPattern.bind_fill (q : RelationPattern) (r : Relation) (c : Confidence) :
+    q.bind ((q.fill r).withScore c) = some r := by
+  simp [bind, fill, Proposition.withScore]
+
 inductive Quantifier where
   | all | some
 

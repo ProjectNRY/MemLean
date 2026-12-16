@@ -25,7 +25,11 @@ test('unit-weight claims stay distinct from the public judgments about them', as
   assert.equal(records.length, common.propositions)
   assert.equal(common.entities.length, 12)
   assert.equal(common.entities.includes('Alice'), false)
-  assert.deepEqual(common.relations, [...vocabulary().map(d=>d.id), '等于', '升起于'])
+  assert.deepEqual(common.relations.slice(0,24), [...vocabulary().map(d=>d.id), '等于', '升起于'])
+  for (const predicate of ['年龄','职业是']) {
+    assert.ok(common.relations.includes(predicate))
+    assert.equal(definition(predicate).meaning,'opaqueRelation')
+  }
   const usage = await m.recall({relations:true,query:'升起于',limit:1})
   assert.equal(usage.relations[0].source,'CommonLib')
   const premises = records.map(r => r.id)
@@ -130,7 +134,8 @@ test('logical triples support conversions, directed conditions and explicit conf
   assert.equal(check([or(a,b)],a).status,'unknown')
   assert.equal(check([a,b,implies(and(a,b),c)],c).status,'supported')
   assert.equal(check([a,implies(and(a,b),c)],c).status,'unknown')
-  assert.equal(assess([a,b,implies(and(a,b),c)],c).positive.confidence,null)
+  // Unit marginals force a unit intersection, even without independence.
+  assert.equal(assess([a,b,implies(and(a,b),c)],c).positive.confidence,1)
   assert.equal(check([a,pair('曾说过',entity('小林'),contains)],b).status,'unknown')
 })
 
@@ -254,7 +259,7 @@ test('public Lean entries separate directed senses from category evidence', asyn
   const m = new Memory(':memory:')
   t.after(()=>m.close())
   const out = await m.recall({query:'苹果笔记本', goal:{relation:'属于类别',args:['苹果','苹果笔记本']}})
-  assert.deepEqual(out.senses.map(s=>s.entity),['苹果（水果）','苹果公司'])
+  assert.deepEqual(out.senses.map(s=>s.entity),['苹果_(水果)','苹果_(公司)'])
   assert.equal(out.knowledge[0].item,'MacBook')
   assert.equal(out.verification.status,'unknown')
   assert.deepEqual(m.query({}).records,[])

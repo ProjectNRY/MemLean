@@ -4,14 +4,53 @@ import { windowSize } from './cognize.js'
 import { associations, isAssociation, type Pair } from './associations.js'
 import { embed, embedQuery, vectorNamespace } from './models.js'
 import { grams, type Group } from './catalog.js'
-import { definition, vocabulary, type Argument } from './index.js'
+import type { Argument, Slot } from './index.js'
+import { accepts, information, type Relations } from './relations.js'
 
 function dot(a: Float32Array, b: Float32Array) {
   return a.reduce((sum, value, i) => sum + value * b[i], 0)
 }
 
+// A Predict request can use the same predicate descriptions and objects many
+// times. Share vectors for identical text only within this request. Never
+// retain the original sentence in the persistent vector cache.
+export function predictionEmbeddings(): typeof embed {
+  const cache = new Map<string,Promise<Float32Array>>()
+  const pending = new Map<string,PromiseWithResolvers<Float32Array>>()
+  async function flush() {
+    const rows = Array.from(pending)
+    pending.clear()
+    for (let start = 0; start < rows.length;) {
+      let end = start, bytes = 0
+      while (end < rows.length && end-start < 8) {
+        bytes += Buffer.byteLength(rows[end][0])
+        if (end > start && bytes > 1500) break
+        end++
+      }
+      const chunk = rows.slice(start,end)
+      try {
+        const vectors = await embed(chunk.map(([text])=>text))
+        chunk.forEach(([,p],i)=>p.resolve(vectors[i]))
+      } catch (error) {
+        for (const [,p] of chunk) p.reject(error)
+      }
+      start = end
+    }
+  }
+  return input => Promise.all(input.map(text => {
+    const cached = cache.get(text)
+    if (cached) return cached
+    const next = Promise.withResolvers<Float32Array>()
+    cache.set(text,next.promise)
+    if (!pending.size) queueMicrotask(flush)
+    pending.set(text,next)
+    return next.promise
+  }))
+}
+
 // Small batches bound the input sent to the embedding service. A cache key includes both signs for a path.
-async function vectors(db: DatabaseSync, docs: { key: string; text: string }[], dims: number) {
+async function vectors(db: DatabaseSync, docs: { key: string; text: string }[], dims: number, persist = true,
+  encode = embed) {
   const read = db.prepare('SELECT vector FROM embedding_vectors WHERE namespace = ? AND dimensions = ? AND body = ?')
   const save = db.prepare('INSERT OR REPLACE INTO embedding_vectors VALUES (?, ?, ?, ?)')
   const result = new Map<string, Float32Array>()
@@ -19,10 +58,10 @@ async function vectors(db: DatabaseSync, docs: { key: string; text: string }[], 
   let bytes = 0
   async function flush() {
     if (!batch.length) return
-    const values = await embed(batch.map(d => d.text))
+    const values = await encode(batch.map(d => d.text))
     if (values.some(v => v.length !== dims)) throw Error('查询与文档的向量维度不一致')
     for (const [i, { key }] of batch.entries()) {
-      save.run(vectorNamespace, dims, digest(key), new Uint8Array(values[i].buffer))
+      if (persist) save.run(vectorNamespace, dims, digest(key), new Uint8Array(values[i].buffer))
       result.set(key, values[i])
     }
     batch = []
@@ -43,45 +82,82 @@ async function vectors(db: DatabaseSync, docs: { key: string; text: string }[], 
   return result
 }
 
-// Search predicates independently of any particular fact. Only names, the
-// BaseLib glossary and the explicit query go to the embedding service.
-export async function findRelations(db: DatabaseSync, query: string, limit: number, shared: string[] = []) {
-  const entries = new Set(vocabulary())
-  for (const name of shared) entries.add(definition(name))
-  for (const row of db.prepare('SELECT id FROM relations ORDER BY id').iterate())
-    entries.add(definition(String(row.id)))
+type DraftEndpoints = {
+  left: Slot; right: Slot; subject?: string; object?: string
+}
 
+// Retrieve direct uses with the endpoint indexes. Phrases held in Wiki and
+// the contents of quoted propositions are never used as example values.
+function examples(db: DatabaseSync, input: DraftEndpoints, names: Iterable<string>) {
+  const subjects = new Set<string>(), objects = new Set<string>()
+  for (const [name,field,target] of [[input.subject,'subject_entity',subjects],
+    [input.object,'object_entity',objects]] as const) {
+    if (name) for (const row of db.prepare(`SELECT DISTINCT relation_id FROM propositions
+      WHERE ${field}=(SELECT id FROM entities WHERE name=?)`).iterate(name))
+      target.add(String(row.relation_id))
+  }
+  const values = new Map<string,string[]>()
+  if (input.object && process.env.MEMLEAN_EMBEDDING_URL) {
+    const query = db.prepare(`SELECT e.name FROM propositions p JOIN entities e ON e.id=p.object_entity
+      WHERE p.relation_id=? AND p.subject_entity IS NOT NULL ORDER BY p.id DESC LIMIT 4`)
+    for (const id of names) values.set(id,query.all(id).map(row => String(row.name)))
+  }
+  return { subjects, objects, values }
+}
+
+// A plain relation lookup only sends names and usage text. Predict additionally
+// ranks prior uses by the object supplied by the agent. Its vector reads
+// never populate SQL, including on the first query in a new database.
+export async function findRelations(db: DatabaseSync, query: string, limit: number, book: Relations,
+  input?: DraftEndpoints, encode = embed) {
+  const entries = book.all()
+  for (const row of db.prepare('SELECT id FROM relations ORDER BY id').iterate()) {
+    const d = book.get(String(row.id))
+    if (!entries.has(d.id)) entries.set(d.id,d)
+  }
+  if (input) for (const [id,d] of entries)
+    if (!accepts(d,input.left,input.right)) entries.delete(id)
+  const uses = input && examples(db,input,entries.keys())
   const target = grams(query)
-  const docs = Array.from(entries, d => {
-    const labels = [d.id, ...d.aliases]
-    const text = [...labels, d.gloss].join(' ').trim()
+  const docs = Array.from(entries.values(), d => {
+    const text = [d.id,...d.aliases,d.gloss].join(' ').trim()
     const exact = d.id === query ? 'name' : d.aliases.includes(query) ? 'alias' : undefined
     const words = grams(text)
     const lexical = [...target].filter(t => words.has(t)).length / Math.sqrt(words.size * target.size || 1)
     return { d, text, key: JSON.stringify(['relation-v1', text]), exact, lexical }
   })
-  // Always keep an exact hit, including when the model is offline.
   let warning: string | undefined
   let scores: number[] | undefined
-  if (!(limit === 1 && docs.some(doc => doc.exact))) {
+  const similar = new Map<string,number>()
+  if (query && docs.length && !(limit === 1 && docs.some(doc => doc.exact))) {
     if (!process.env.MEMLEAN_EMBEDDING_URL) warning = 'lexical_only'
     else try {
-      const [q] = await embedQuery(query)
-      const index = await vectors(db, docs, q.length)
+      const [q,obj] = await encode(input?.object ? [query,input.object] : [query])
+      const samples = [...new Set(Array.from(uses?.values.values() ?? []).flat())]
+        .map(text => ({ key:JSON.stringify(['object-v1',text]), text }))
+      const index = await vectors(db, [...docs,...samples], q.length, !input, encode)
       scores = docs.map(doc => dot(q, index.get(doc.key)!))
+      if (obj && uses) for (const [id,values] of uses.values) {
+        const similarities = values.map(text => dot(obj,index.get(JSON.stringify(['object-v1',text]))!))
+        if (similarities.length) similar.set(id,Math.max(...similarities))
+      }
     } catch { warning = 'embedding_unavailable' }
   }
-  const relations = docs.map((doc, i) => ({ ...doc, score: scores?.[i] ?? doc.lexical }))
-    .filter(doc => doc.exact || doc.score > 0)
-    .sort((a, b) => Number(!!b.exact) - Number(!!a.exact) || b.score - a.score || b.lexical - a.lexical)
-    .slice(0, limit)
-    .map(({ d, exact }) => ({
-      relation: d.id, source: d.meaning !== 'opaqueRelation' ? 'BaseLib' : shared.includes(d.id) ? 'CommonLib' : 'local',
-      args: [d.subject, d.object], aliases: d.aliases,
-      ...(d.objectCategory && { objectCategory:d.objectCategory }),
-      ...(d.gloss && { usage: d.gloss }), match: exact ?? (scores ? 'embedding' : 'lexical'),
-    }))
-  return { relations, ...(warning && { warnings: [warning] }) }
+  const ranked = docs.map((doc, i) => {
+    const id = doc.d.id
+    const fromSubject = uses?.subjects.has(id), fromObject = uses?.objects.has(id)
+    const semantic = similar.get(id) ?? 0
+    const score = (scores?.[i] ?? doc.lexical) + (input ? 0.2 * doc.lexical + 0.5 * Math.max(0,semantic)
+      + (fromSubject ? 0.12 : 0) + (fromObject ? 0.2 : 0) : 0)
+    const via = [...(fromSubject ? ['subject'] : []), ...(fromObject ? ['object'] :
+      semantic > 0 ? ['similar_object'] : [])]
+    return { ...doc, score, via }
+  }).filter(doc => doc.exact || doc.score > 0)
+    .sort((a,b) => Number(!!b.exact)-Number(!!a.exact) || b.score-a.score || b.lexical-a.lexical)
+  const relations = ranked.slice(0,limit).map(({d,exact,via}) => ({
+    ...information(d), match:exact ?? (scores ? 'embedding' : 'lexical'), ...(via.length && {via}),
+  }))
+  return { relations, ...(warning && { warnings:[warning] }) }
 }
 
 function pairs(groups: Group[], singles: Map<string, Float32Array>, reviewed: ReturnType<typeof associations>) {

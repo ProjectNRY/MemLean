@@ -4,6 +4,16 @@ import Lean.Data.Json
 namespace MemLean.Core.BaseLib
 open Lean Probability
 
+/-- Advice about a relation is part of its declaration. The referenced
+    operation acts on a draft, never on a relation as a term. -/
+structure Suggestion where
+  relation : Relation
+  prompt : String
+
+structure Declaration extends Vocabulary where
+  suggestions : List Suggestion := []
+  related : List Relation := []
+
 /-- The proof depends on the selected hypotheses. It is not an axiom of Lean. -/
 structure Entry where
   key : String
@@ -19,10 +29,14 @@ structure Library where
   entries : List Entry := []
   declaredEntities : List Entity := []
   declaredRelations : List Relation := []
+  declarations : List Declaration := []
 
 namespace Library
 
 def propositions (lib : Library) : List Proposition := lib.entries.map (·.goal)
+
+theorem declarations_preserve_premises (lib : Library) (ds : List Declaration) :
+    ({ lib with declarations := ds } : Library).propositions = lib.propositions := rfl
 
 private def collect {α : Type} (entity : Entity → List α) (relation : Relation → List α) :
     Term → List α
@@ -40,9 +54,54 @@ def entities (lib : Library) : List Entity :=
 def relations (lib : Library) : List Relation :=
   let extra := lib.propositions.flatMap fun p =>
     collect (fun _ => []) (fun r => [standard r]) (.proposition p)
-  (vocabulary.map (fun row => Relation.mk row.name) ++ lib.declaredRelations.map standard ++ extra).eraseDups
+  (vocabulary.map (fun row => Relation.mk row.name) ++ lib.declaredRelations.map standard ++
+    lib.declarations.map (fun d => Relation.mk d.name) ++ extra).eraseDups
+
+-- A handwritten proof must use the declared predicate itself. Rewriting a
+-- private alias in a compiled goal could change the identity of a premise.
+private def checkTerm (ds : List Declaration) : Term → Except String Unit
+  | .entity _ => pure ()
+  | .proposition (.triple s r o _ _) => do
+    if let some d := ds.find? (fun d => d.name == r.id || d.aliases.contains r.id) then
+      unless r.id == d.name do throw s!"use canonical relation {d.name} in the library"
+      unless d.signature.accepts s o do throw s!"invalid endpoints for {d.name}"
+    checkTerm ds s
+    checkTerm ds o
+
+-- New predicates can narrow the endpoint sorts, but a declaration cannot
+-- grant a logical rule or change the interpretation of an existing operator.
+def validateDeclarations (lib : Library) : Except String Unit := do
+  let mut used := vocabulary.flatMap fun d => d.name :: d.aliases
+  for d in lib.declarations do
+    unless d.signature.meaning == .opaqueRelation do
+      throw s!"new relation {d.name} cannot declare a built-in logical meaning"
+    for id in d.name :: d.aliases do
+      if id.trimAscii.isEmpty || id.trimAscii.toString != id || id.length > 128 || used.contains id then
+        throw s!"invalid or duplicate relation spelling: {id}"
+      used := id :: used
+    for hint in d.suggestions do
+      if hint.relation.id.trimAscii.isEmpty || hint.prompt.trimAscii.isEmpty then
+        throw s!"empty suggestion for {d.name}"
+    for other in d.related do
+      if other.id.trimAscii.isEmpty then throw s!"empty reference for {d.name}"
+  unless lib.declarations.isEmpty do
+    for e in lib.entries do
+      for p in e.goal :: e.sources do checkTerm lib.declarations (.proposition p)
 
 end Library
+
+def Slot.label : Slot → String
+  | .entity => "Entity"
+  | .proposition => "Proposition"
+  | .either => "Either"
+
+def Declaration.toJson (d : Declaration) : Json :=
+  let hints := d.suggestions.map fun h =>
+    Json.mkObj [("relation", Lean.toJson h.relation.id), ("prompt", Lean.toJson h.prompt)]
+  Json.mkObj [("id", Lean.toJson d.name), ("aliases", Lean.toJson d.aliases),
+    ("subject", Lean.toJson d.signature.subject.label), ("object", Lean.toJson d.signature.object.label),
+    ("meaning", Lean.toJson "opaqueRelation"), ("gloss", Lean.toJson d.gloss),
+    ("suggestions", .arr hints.toArray), ("related", Lean.toJson (d.related.map (·.id)))]
 
 def given (key : String) (p : Proposition) : Entry :=
   { key, goal := p, sources := [p], proof := .premise (.head _) }
@@ -89,10 +148,12 @@ def Entry.exportJson (e : Entry) : Except String Json := do
   return Json.mkObj (("prior", toJson range) :: fields target)
 
 def Library.exportJson (lib : Library) (catalog : Bool := false) : Except String Json := do
+  lib.validateDeclarations
   let rows ← lib.entries.mapM Entry.exportJson
   let index := if catalog then [
     ("entities", toJson (lib.entities.map (·.id))),
-    ("relations", toJson (lib.relations.map (·.id)))] else []
+    ("relations", toJson (lib.relations.map (·.id))),
+    ("declarations", .arr (lib.declarations.map Declaration.toJson).toArray)] else []
   return Json.mkObj ([
     ("owner", toJson lib.owner.id), ("entries", .arr rows.toArray)] ++ index)
 

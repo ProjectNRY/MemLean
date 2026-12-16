@@ -2,7 +2,7 @@ import { relationFilter, type Graph } from './storage.js'
 import { definition } from './index.js'
 import { z } from 'zod'
 
-const label = z.string().trim().min(1).max(128).regex(/^[^\p{Cc}]+$/u)
+const label = z.string().trim().min(1).max(128).refine(s=>!/\p{Cc}/u.test(s),'来源名称不能含控制字符')
 export const wikiText = z.string().max(16384).refine(s => !!s.trim() && s.isWellFormed() && !s.includes('\0'))
 export const source = z.strictObject({
   who: label, event: label, when: label.optional(), how: label.optional(),
@@ -11,20 +11,22 @@ export const source = z.strictObject({
   confidence: z.number().min(0).max(1).optional(),
 }).refine(v => v.wiki === undefined || v.what !== undefined, '保存原文 Wiki 需要指定 source.what')
 
-// Each speech event can point to a shared original. A repeated extraction
-// may fill an empty Wiki but must not silently change a previous quotation.
+export function attachOriginal(graph: Graph, content: number, name: string, wiki?: string) {
+  const link = graph.put(content, '原文', name)
+  if (wiki !== undefined) {
+    const old = graph.entityInfo(name)?.wiki
+    if (old != null && old !== wiki) throw Error('原文实体已有不同正文，请核对原文实体名或显式编辑 Wiki')
+    graph.setWiki(name, wiki)
+  }
+  return link.id
+}
+
+// Each speech event can point to a shared original.
 export function recordSource(graph: Graph, content: number, input: z.infer<typeof source>) {
   const speech = graph.put(input.who, '曾说过', content, false, input.confidence).id
   const occurrence = graph.put(speech, '发生在', input.event).id
   if (input.when) graph.put(input.event, '时间', input.when)
-  if (input.what) {
-    graph.put(occurrence, '原文', input.what)
-    if (input.wiki !== undefined) {
-      const old = graph.entityInfo(input.what)?.wiki
-      if (old != null && old !== input.wiki) throw Error('原文实体已有不同正文，请核对原文实体名或显式编辑 Wiki')
-      graph.setWiki(input.what, input.wiki)
-    }
-  }
+  if (input.what) attachOriginal(graph, occurrence, input.what, input.wiki)
   if (input.how) graph.put(input.event, '方式', input.how)
   return { speech, occurrence }
 }

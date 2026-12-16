@@ -135,6 +135,16 @@ def state (item value : Entity) : Proposition :=
 def degree (p : Proposition) (level : Entity) : Proposition :=
   .triple (.proposition p) ⟨"程度"⟩ (.entity level)
 
+/-- The caller identified a trait and, optionally, its degree. Neither
+    vocabulary membership nor a probability estimate is required. -/
+def adjective (item property : Entity) (level : Option Entity) : Proposition :=
+  match level with
+  | none => trait item property
+  | some d => degree (trait item property) d
+
+theorem adjective_preserves_trait (item property d : Entity) :
+    adjective item property (some d) = degree (adjective item property none) d := rfl
+
 theorem degree_identity (p q : Proposition) (d e : Entity) :
     degree p d = degree q e ↔ p = q ∧ d = e := by simp [degree]
 

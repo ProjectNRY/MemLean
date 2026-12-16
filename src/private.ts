@@ -163,7 +163,7 @@ function readLibrary(module: string, data: LibraryData) {
     return { id: 'lib:' + module + ':' + row.key, value, prior: row.prior }
   })
   const catalog = data.entities && data.relations && {
-    module, owner, entities:data.entities, relations:data.relations, propositions:entries.length,
+    module, owner, entities:data.entities, relations:data.relations, declarations:data.declarations ?? [], propositions:entries.length,
   }
   return { owner, entries, catalog }
 }

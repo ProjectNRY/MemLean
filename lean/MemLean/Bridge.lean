@@ -60,11 +60,6 @@ private def pattern (j : Json) : Except String Pattern := do
   let r := standard ⟨← (← j.getObjVal? "relation").getStr?⟩
   return ⟨← slot a, r, ← slot b, ← (← j.getObjVal? "negated").getBool?⟩
 
-private def slotName : Slot → String
-  | .entity => "Entity"
-  | .proposition => "Proposition"
-  | .either => "Either"
-
 private def indices {Γ p} (ev : Option (Evidence Γ p)) : Json :=
   toJson (ev.map fun e => e.used.eraseDups.mergeSort)
 
@@ -74,14 +69,20 @@ private def decimal (r : Rat) : Json :=
   let e := r.den.log2
   .num ⟨r.num * ((10 ^ e : Nat) / r.den), e⟩
 
+private def distributionJson : Probability.Distribution.Result → Json
+  | .budget => Json.mkObj [("status", toJson "budget")]
+  | .infeasible => Json.mkObj [("status", toJson "infeasible")]
+  | .optimal lo hi => Json.mkObj [("status", toJson "optimal"),
+    ("exact", toJson [s!"{lo.num}/{lo.den}", s!"{hi.num}/{hi.den}"])]
+
 private def sideJson : Option Belief.Side → Json
   | none => .null
-  | some side => Json.mkObj [
+  | some side => Json.mkObj (side.distribution.toList.map (fun d => ("distribution", distributionJson d)) ++ [
       ("steps", toJson side.steps), ("inferenceSteps", toJson side.inferenceSteps),
       ("supplemental", toJson side.supplemental),
       ("confidence", toJson (side.bounds.value?.map decimal)),
       ("bounds", toJson [decimal side.bounds.lo.val, decimal side.bounds.hi.val]),
-      ("blockers", toJson side.blockers), ("zero", toJson side.zero)]
+      ("blockers", toJson side.blockers), ("zero", toJson side.zero)])
 
 private def statusName : Bool × Bool → String
   | (true, true) => "conflict"
@@ -112,6 +113,8 @@ private def incompleteFields : List (String × Json) :=
 
 private def assessmentFields (v : Belief.Result) : List (String × Json) :=
   if v.incomplete then incompleteFields else
+  let conflict := v.positive.any (·.probabilityConflict) || v.negative.any (·.probabilityConflict)
+  (if conflict then [("probabilityConflict", toJson true)] else []) ++
   [("status", toJson (status v.positive v.negative)), ("reliable", toJson v.reliable),
    ("positive", sideJson v.positive), ("negative", sideJson v.negative)] ++ duplicateFields v.duplicates
 
@@ -145,11 +148,19 @@ private def definitionJson (r : Relation) : Json :=
   let category := d.objectCategory?.toList.map fun e => ("objectCategory", toJson e.id)
   Json.mkObj (category ++ [("id", toJson name.id), ("aliases", toJson ((entry.map (·.aliases)).getD [])),
     ("gloss", toJson ((entry.map (·.gloss)).getD "")),
-    ("subject", toJson (slotName d.subject)), ("object", toJson (slotName d.object)),
+    ("subject", toJson (d.subject.label)), ("object", toJson (d.object.label)),
     ("meaning", toJson ((reprStr d.meaning).splitOn ".").getLast!)])
 
 private def run (input : String) : Except String Json := do
   let j ← Json.parse input
+  if let .ok attr := j.getObjVal? "adjective" then
+    fields j ["adjective", "subject", "degree"]
+    let item : Entity := ⟨← (← j.getObjVal? "subject").getStr?⟩
+    let property : Entity := ⟨← attr.getStr?⟩
+    let degree ← match j.getObjVal? "degree" with
+      | .ok d => pure (some (Entity.mk (← d.getStr?)))
+      | .error _ => pure none
+    return Core.BaseLib.encode (Attribute.adjective item property degree)
   if let .ok flag := j.getObjVal? "base" then
     fields j ["base"]
     unless ← flag.getBool? do throw "expected base library request"
@@ -167,8 +178,13 @@ private def run (input : String) : Except String Json := do
     return definitionJson ⟨← id.getStr?⟩
   if let .ok q := j.getObjVal? "match" then
     fields j ["match", "record"]
-    let query ← pattern q
     let p ← parseProposition 64 (← j.getObjVal? "record")
+    if (← q.getObjVal? "relation") == .null then
+      fields q ["relation", "args", "negated"]
+      let #[a,b] ← (← q.getObjVal? "args").getArr? | throw "expected two fixed endpoints"
+      let query : RelationPattern := ⟨← parseTerm a, ← parseTerm b, ← (← q.getObjVal? "negated").getBool?⟩
+      return toJson ((query.bind p).map (·.id))
+    let query ← pattern q
     return toJson ((query.bind p).map Core.BaseLib.term)
   if let .ok xs := j.getObjVal? "authorities" then
     fields j ["authorities"]

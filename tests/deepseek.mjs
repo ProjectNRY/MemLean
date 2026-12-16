@@ -84,11 +84,11 @@ const logic = [
   [opinion, 'supported', true, 0.35, [31]],
 ]
 
-async function runOpenCode(instruction) {
+async function runOpenCode(instruction, sessionConfig = config) {
   const run = promisify(execFile)(process.env.OPENCODE_BIN || 'opencode',
-    ['run', '--pure', '--model', model, '--format', 'json', instruction], {
-      cwd: dir, timeout: 100000, maxBuffer: 2 ** 22,
-      env: { ...process.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) },
+    ['run', '--pure', '--dir', dir, '--model', model, '--format', 'json', instruction], {
+      cwd: dir, timeout: 240000, maxBuffer: 2 ** 22,
+      env: { ...process.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(sessionConfig) },
     })
   run.child.stdin.end()
   const { stdout } = await run.catch(error => {
@@ -176,10 +176,27 @@ async function decompose(group) {
     '许宁只有完成培训才能操作仪器，这条规则只适用于实习期。',
     '林舟认为许宁可以进入实验室，获准进入的时间仅限周三。',
   ]
-  const groups = { baseline:familiar, hint:familiar, example:familiar, transfer, unseen, scope, conditions }
+  const sentences = [
+    '陈梨不认为唐宁喜欢滑雪。', '陈梨认为唐宁不喜欢滑雪。', '小林不是没有白卡。',
+    '乔安把相机买下了。','相机被乔安买下了。','宋华是一名医生。',
+    'Bob 有八成把握认为 Alice 有点笨。','只有许宁通过考试，许宁才能领取证书。',
+  ]
+  const statements=[
+    'Alice 的老师是医生。','宋华的导师是工程师。','唐宁在2024年5月1日是二十岁。','小林二十岁。',
+    'Alice 很缜密。','乔安把手稿装订了。','合同被陈梨公证了。','陈梨说过“唐宁的老师是医生”。',
+  ]
+  const together = [statements.join('\n')]
+  const groups = { baseline:familiar, hint:familiar, example:familiar, transfer, unseen, scope, conditions,
+    sentences, direct:statements, predict:statements, separate:together, batch:together, together }
   const instruction = '请用 memlean_Remember 记住下面的内容。写完后只回复写入的编号。'
   const prompts = {
     baseline: '',
+    sentences: '',
+    direct: '',
+    predict: '可先使用 memlean_Predict 获取建议。',
+    separate: '可以用 memlean_Predict 获取建议。每次工具调用只处理一条判断。',
+    batch: '可以用 memlean_Predict 获取建议。同一轮的多条判断请用 items 合并调用每个工具。',
+    together: '可以用 memlean_Predict 获取建议。',
     transfer: '',
     unseen: '',
     scope: '',
@@ -194,25 +211,43 @@ async function decompose(group) {
     const cases = groups[name]
     const prompt = instruction + hint + '\n'
     console.log(JSON.stringify({ model, group: name, prompt, cases: cases.length }))
-    for (const [index, sentence] of cases.entries()) {
+    async function trialAt(index) {
+      const sentence = cases[index]
       const path = join(dir, name + index + '.sqlite')
-      config.mcp.memlean.environment = mcpEnv(path)
+      const session = structuredClone(config)
+      const advice = ['predict','separate','batch','together'].includes(name)
+      if (advice) session.permission.memlean_Predict='allow'
+      session.mcp.memlean.environment = mcpEnv(path)
       const trial = { group: name, index, sentence }
       try {
-        const events = await runOpenCode(prompt + sentence)
+        const events = await runOpenCode(prompt + sentence, session)
         const calls = events.filter(e => e.type === 'tool_use' && e.part.tool === 'memlean_Remember')
           .map(({ part: { state } }) => ({ input: state.input, status: state.status }))
+        if (advice) trial.predict=events.filter(e=>e.type==='tool_use' && e.part.tool==='memlean_Predict')
+          .map(({part:{state}})=>{
+            const {input,status}=state
+            if (status!=='completed') return {input,status}
+            const response=JSON.parse(state.output)
+            const advice = (response.results ?? [response]).map(r=>({status:r.status,choice:r.predicate?.relation,
+              suggestions:r.predicate?.suggestions,warnings:r.warnings}))
+            return {input,status,advice}
+          })
         const memory = new Memory(path)
         try {
           const { records, nextAfterId } = memory.query({ depth: 0, limit: 32 })
           const rows = records.map(({ counts, ...row }) => row)
-          console.log(JSON.stringify({ ...trial, calls, rows, nextAfterId }))
           if (!calls.some(c => c.status === 'completed') || !rows.length || nextAfterId) process.exitCode = 1
+          return { ...trial, calls, rows, nextAfterId }
         } finally { memory.close() }
-      } catch {
-        console.log(JSON.stringify({ ...trial, error: 'session or graph read failed' }))
+      } catch (err) {
         process.exitCode = 1
+        return { ...trial, error: err.message.startsWith('OpenCode failed (') ? err.message : 'session or graph read failed' }
       }
+    }
+    const batch = process.argv.includes('--parallel') ? 3 : 1
+    for (let i = 0; i < cases.length; i += batch) {
+      const results = await Promise.all(cases.slice(i,i+batch).map((_,k)=>trialAt(i+k)))
+      for (const result of results) console.log(JSON.stringify(result))
     }
   }
 }
