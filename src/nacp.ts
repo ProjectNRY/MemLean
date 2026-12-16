@@ -1,8 +1,9 @@
 import { NACAB } from '@nyirusu/nasdk/NACAB'
 import type { AbilityProcessor } from '@nyirusu/nasdk/types'
 import type { z } from 'zod'
-import { Memory, query, recall, remember, verify } from './memory.js'
+import { Memory, predict, query, recall, remember, verify } from './memory.js'
 import { cognize } from './cognize.js'
+import { vocabulary } from './index.js'
 
 /** Bind processor to an NApp with app.bindProcessor('ability', processor). */
 export function createMemLean(path?: string) {
@@ -17,15 +18,38 @@ export function createMemLean(path?: string) {
     tools.push({ name, description, inputSchema })
   }
 
-  register('Remember', '写入 SQL。主体意见与生效库重复或冲突时返回 findings，留给 Cognize 复核。传 relation 和两个 args，可用实体、内嵌命题或 {"ref":1}。记录发言时传内容和 source，who 是说话人，event 是发言事件，when 为时间，what 为原文位置，how 为方式。不会自动赞同。动作 P 归入事件用 (P,发生在,E0)。“苹果”有多个义项时可用 (苹果,消歧义,苹果公司)，各义项分别写 Wiki。negated 表示显式否定。agent 简写“该主体认为此命题”。when 表达条件规则，confidence 为条件概率。单独传 entity 和 wiki 写入说明，传 null 清除。',
+  register('Predict', [
+    '补谓语用 Predict。查询已记录的谓语用 Query。把本轮所有省略谓语或“是”含糊的判断合并，只取转述里面的判断。照录完整指称，保留名称内部的空格和大小写。附原句 text。明确的动作直接 Remember。',
+    '{"items":[{"subject":"小林的导师","object":"画家","text":"小林的导师是画家。"},{"subject":"小雨","object":"十八岁","text":"小雨十八岁。"}]}',
+    '单条可直接传一项。已选谓语可填 relation 核对。agent 只选择私人库。依次读 results 的 draft、predicate.suggestions、related、senses、warnings。未选中时看 candidates，可新建谓语。核对否定、方向和限定后再 Remember。建议不写入，也不能充当证据。',
+  ].join('\n'), predict, input => memory.predict(input))
+  register('Remember', [
+    '同一轮确认的多条判断用 items 一次写入，逐项读 results。每项独立。单条可直接传一项。保留完整主语，如“甲的同事”。实体按原名匹配，内部空格和大小写也要保留。谓语不明的判断一起 Predict。核对 draft 后，按原句补回时间和转述。',
+    '每层 relation 填动作或关系，args 只填 [主语,宾语]。把字句、被动句写成谁做了什么。仅在原文给出事件时写(动作命题,发生在,事件编号)。不要编造事件。以下是动作、时间限定、转述合并写入的例子。',
+    '{"items":[{"relation":"借阅","args":["甲","图书"]},{"relation":"限定","args":[{"relation":"居住于","args":["乙","杭州"]},"去年"]},{"relation":"曾说过","args":["丙",{"relation":"持有","args":["丁","白卡"]}]}]}',
+    '主宾可为实体名、嵌套命题或 {"ref":已知编号}。复用同批命题时只给前项根命题加 key，后项用 {"local":"前项的key"}。任一项非法会整批回滚，修正后重交整批。',
+    '性质可直接传 {"subject":"小雨","adjective":"细心","degree":"很"}，任意性质词均可，程度可省略。嵌套时写(人,特征,性质)再写(属性命题,程度,很)。临时情况用状态。',
+    '判断写(人,认为,完整内容)。只说过用曾说过。否定只给该层加 negated:true。confidence 只填明示概率，省略取 1。不要补态度或重复传 agent。相同内容自动复用，写入不会成为信念。',
+    '日期或情境写(P,限定,日期或情境)，不要填 when，不要补时间。只要 A 就 B 写(A,蕴含,B)，只有 A 才 B 写(A,前提,B)。',
+    '有发言事件才填 source。直接附原文可用 original:{name,wiki}。单独传 entity 和 wiki 写说明，null 清除。',
+  ].join('\n'),
     remember, input => memory.remember(input))
-  register('Recall', '按 query 搜索，传 agent 和 goal 时，verification 只用公共库和该主体已生效的私人依据。findings 是本次遇到并登记的重复或冲突，保留原库。核对 steps、supplemental、blockers、reliable 和置信区间。readingVerification 是加入 reading 后的假设结果，不能当作库证明。sources 给出发言事件、原文引用和标注，unknown 仍应说明来源。evidence 分列推演所用前提的授权和来源。senses 列出消歧义记录，entityHints 补充 Wiki 语境。要求主语或宾语时传 pattern 如 {"relation":"开发","args":["苹果公司",{"var":"产品"}]}，按 matches[].binding 返回匹配值。结构匹配与证明分别报告。',
+  register('Recall', [
+    '按 query 搜索记忆。填空只传 query 和 pattern，例如 {"query":"太阳从哪里升起","pattern":{"relation":"升起于","args":["太阳",{"var":"Where"}]}}。变量只能放在 pattern 里，已知两端时可查询谓语。',
+    '按主语、宾语的顺序填 pattern。E 是实体，P 是命题，* 表示均可。' +
+      Object.entries(Object.groupBy(vocabulary(), d => [d.subject,d.object].map(s => s === 'Either' ? '*' : s[0]).join('×')))
+        .map(([signature, rows]) => signature + ' 用' + rows!.map(d => d.id).join('、')).join('。') + '。业务关系使用已有名称。',
+    '实体名和编号要精确。事件 E0 只填 E0，本地命题 1 填 {"ref":1}。读 matches 的 binding 查本地记录，读 libraryMatches 的 binding 查常识和已生效的信念。查私人库时加 agent。',
+    '核验完整命题时传 goal。verification 使用常识和指定主体的生效信念。readingVerification 是假设推演，省略 reading 沿用该主体上次选定的假设。核对 evidence、reliable 和置信区间，unknown 也报告 sources。findings 留给 Cognize。',
+    'inferenceSteps 是推导深度，steps 是依据编号。incomplete 表示核验未完成。推导得到的结论不代表主体此前已经知道。',
+    '只查关系用 {"query":"必要条件","relations":true}，可加 agent 选择私人库。核对 suggestions、related 和端点类型，提示不能作证。',
+  ].join('\n'),
     recall, input => memory.recall(input))
-  register('Query', '按 id、外层 entity 或 relation 查命题。pattern 如 {"relation":"消歧义","args":["苹果",{"var":"义项"}]}，取 records[].binding。主语和宾语都用变量时重复同一个变量名表示相等。entity 同时返回 entityInfo 和完整 Wiki。references 反查直接引用该本地命题编号的记录。用 references 和 relation 发生在 查事件，再按事件 entity 汇集记录。depth=0 返回直接引用，默认 6。counts 给出 E、P、R 出现次数。按 nextAfterId 翻页。library:true 查询公共前提和 agent 对应的私人库。',
+  register('Query', '精确查已有记录，未命中返回空。建议新表述用 Predict。多项查找一次传 {"items":[{"entity":"甲"},{"id":1}]}，逐项读 results。按 id、外层 entity 或 relation 查命题。查两端间已有谓语用 {"pattern":{"relation":{"var":"R"},"args":["甲","乙"]}}，读 records[].binding.R。查宾语用 {"pattern":{"relation":"消歧","args":["苹果",{"var":"义项"}]}}。两端重复同一变量表示相等。entity 返回完整 Wiki。references 反查引用该本地编号的记录。depth=0 返回直接引用，默认 6。counts 为 E、P、R 出现次数。按 nextAfterId 翻页。library:true 查公共和 agent 私人先验。owner 是所属主体。首页含 base、common 和 imported 词表。',
     query, input => memory.query(input))
-  register('Check', '仅在显式 premises 下校验 goal。也可省略 goal，传 pattern（用 {"var":"x"} 标记一个未知项）、quantifier（forall 或 exists）和 domain（非空的实体名或 ref 列表，自动分批），逐项核验。未提供 agent 时检查假设，belief:true 可推演。提供 agent 时只解包该主体的直接判断及其已选前提。用 {reviewer,key} 和 belief:true 可回放私人信念。禁止混用多个主体。',
+  register('Check', '仅在显式 premises 下校验 goal。也可省略 goal，传 pattern（用 {"var":"x"} 标记一个未知项）、quantifier（forall 或 exists）和 domain（非空的实体名或 ref 列表，自动分批），逐项核验。未提供 agent 时检查假设，belief:true 可推演。提供 agent 时只解包该主体的直接判断及其已选前提。用 {reviewer,key} 和 belief:true 可回放私人信念。禁止混用多个主体。inferenceSteps 从前提的 0 步算起。incomplete 表示预算内无法完成核验。',
     verify, input => memory.check(input))
-  register('Cognize', '按 reviewer 整理。reading 设置假设。include 提交该主体的认为、赞同或反对编号。adopt 收纳可靠的推导。duplicates 优先清理 SQL 重复项。冲突先看 blocked 和 pending。下一轮用 repair 指定 opinion 和 side，sql 撤回待审意见，lean 外溢相关私人前提并重验证明。returned 列出退回的证明。resolve:true 仅复审已经外溢的争议。completed 只记进度。exportLibrary:true 重建私人 Lean 模块。',
+  register('Cognize', '按 reviewer 整理。reading 设置假设。include 提交该主体的认为、赞同或反对编号。adopt 收纳可靠的推导。重提推导产生的意见只重验依据。relation 任务的 suggestedRelation 只是待核对的标准关系，不推定等价。duplicates 优先清理 SQL 重复项。冲突先看 blocked 和 pending。下一轮用 repair 指定 opinion 和 side，sql 撤回待审意见，lean 外溢相关私人前提并重验证明。returned 列出退回的证明。遇到 repair_pending 先处理 via 指向的争议。resolve:true 仅复审已经外溢的争议。completed 只记进度。exportLibrary:true 重建私人 Lean 模块。',
     cognize, input => memory.cognize(input))
 
   return { processor, tools, authorize: memory.authorize.bind(memory), close: () => memory.close() }

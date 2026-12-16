@@ -1,14 +1,27 @@
 # MemLean: Formalization of memory, structuring of propositions
 
-[中文 PDF](MemLean_zh.pdf) · [English PDF](MemLean_en.pdf)
+CyanFalse · ProjectNRY
 
-[Core.lean](../lean/MemLean/Core.lean) proves the counting identity for every partial expansion of a term. [Relations.lean](../lean/MemLean/Core/BaseLib/Relations.lean) covers one-layer attitude reading and subject isolation. [Logic.lean](../lean/MemLean/Core/BaseLib/Logic.lean) contains the support and event separation theorems. The SQLite traversal and the MCP boundary are exercised separately by [storage.test.mjs](../tests/storage.test.mjs).
+[English paper](MemLean_en.pdf) · [中文论文](MemLean_zh.pdf)
 
-Section 2.2 uses an event entity to distinguish two occurrences of the same purchase. The [worked example](../skills/memlean/SKILL.md#事件与实体-wiki) shows how to find references to an action and retrieve payments for the selected event. Section 3.1 describes the optional Wiki entry on any entity. The text can help an agent resolve a name. It supplies no logical premise.
+Both the English and Chinese editions describe the MemLean 0.0.4 development version. The section and table numbers below apply to both editions.
 
-The Lean declarations `Support.sound` and `Support.literal_mem` give the support interpretation and the key implication in Theorem 6. The converse follows from `Derivable.premise`. The declarations `Event.identity` and `Event.separate` specialize the argument to event occurrences. The [seven focused cases](../goal/0.0.2.events.jsonl) report retrieval and interpretation with synthetic inputs.
+## Reading guide
 
-Use the following commands at the repository root with the pinned Lean toolchain and Node.js 24.
+| Sections | Subject | Implementation and evidence |
+| --- | --- | --- |
+| 2–3 | Shared references, occurrences, attributed attitudes and source text | [Types](../lean/MemLean/Core/Types.lean), [Relations](../lean/MemLean/Core/BaseLib/Relations.lean), [source handling](../src/provenance.ts) |
+| 4 | Predicate suggestions, structural queries and prior libraries | [Query](../lean/MemLean/Core/BaseLib/Query.lean), [Library](../lean/MemLean/Core/BaseLib/Library.lean), [CommonLib](../lean/MemLean/Core/CommonLib.lean) |
+| 5–6 | Relative support, bounded search and scope propagation | [Logic](../lean/MemLean/Core/Logic.lean), [Search](../lean/MemLean/Core/Search.lean), [Qualification](../lean/MemLean/Core/BaseLib/Qualification.lean) |
+| 7–8 | Conditional probability, shared premises and linear optimization | [Probability](../lean/MemLean/Core/Probability.lean), [Distribution](../lean/MemLean/Core/Distribution.lean), [assessment](../lean/MemLean/Belief.lean) |
+| 9 | Withdrawal, independent paths and replay of earlier endorsements | [Private libraries](../src/private.ts), [revision cases](../tests/lifecycle.test.mjs) |
+| 10–12 | Evaluation, limitations and conclusions | [Experiment records](../goal/0.0.4.md), [scoring rules](../goal/0.0.4.tests.md) |
+
+Appendix A lists the Lean declarations behind the main results. The depth bound in `Proposition.invariant` applies uniformly. Theorem 1 also gives a paper proof for arbitrary partial expansion of a single root.
+
+## Reproducing the examples
+
+At the repository root, use Node.js 24 and the [pinned Lean toolchain](../lean-toolchain).
 
 ```sh
 npm ci
@@ -16,10 +29,17 @@ npm run build
 npm test
 ```
 
-Table 1 can be reproduced by writing the four inputs in [Example.json](Example.json) in order to an empty database. Use Query with id 4 and depths 0, 1, and 2. The unexpanded reference to the root itself is the mathematical starting point, before any call to Query. The Chinese predicates in the fixture denote likes, believes, and relates.
+For Table 1, write the four inputs from [Example.json](Example.json) in order to an empty database. Query record 4 at depths 0, 1 and 2. The initial unexpanded reference precedes the first lookup. The Chinese predicates denote likes, believes and relates. The two attitudes belong to Nyirusu and Olivia. Phoebe has no direct reading. The fixture shows selected result fields.
 
-[Example.sql](Example.sql) independently computes the three expanded rows of Table 1 in SQLite. Run it against the four-record example. Use the path of the populated database in the command below.
+[Example.sql](Example.sql) computes the three expanded rows independently. Run it from this directory with the path of the populated database.
 
 ```sh
 sqlite3 -readonly -header -column Example.sqlite < Example.sql
+```
+
+[Probability cases](../tests/probability.test.mjs) cover Table 2 and the joint bounds. [Inference cases](../tests/inference.test.mjs) include the fifteen lamp queries in Table 3. The optional [independent comparison](../tests/compare-distribution.py) needs NumPy and SciPy. The [graph scorer](../tests/score-predict.mjs) reads the archived writing trials for Tables 4 and 5. Run both from the repository root.
+
+```sh
+python3 tests/compare-distribution.py
+node tests/score-predict.mjs goal/0.0.4.direct.jsonl goal/0.0.4.pre-first.jsonl goal/0.0.4.pre.jsonl goal/0.0.4.predict/*.jsonl
 ```

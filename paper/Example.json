@@ -21,7 +21,7 @@
     {
       "relation": "认为",
       "args": [
-        "AgentB",
+        "Olivia",
         {
           "ref": 1
         }
@@ -75,7 +75,7 @@
         {
           "relation": "认为",
           "args": [
-            "AgentB",
+            "Olivia",
             {
               "ref": 1
             }
@@ -111,7 +111,7 @@
         {
           "relation": "认为",
           "args": [
-            "AgentB",
+            "Olivia",
             {
               "relation": "喜欢",
               "args": [
@@ -159,7 +159,7 @@
         "status": "supported"
       }
     },
-    "AgentB": {
+    "Olivia": {
       "readings": [
         {
           "via": 3,
@@ -186,7 +186,7 @@
         "status": "supported"
       }
     },
-    "AgentC": {
+    "Phoebe": {
       "readings": [],
       "verification": {
         "negative": null,

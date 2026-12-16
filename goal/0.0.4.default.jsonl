@@ -1,0 +1,10 @@
+{"model":"bmb/deepseek-v4.1-flash","inputs":31,"ids":[1,2,3,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,22,25,28,32,34,37,39,41,44,46,49,52,54],"embedding":"text-embedding-3-small","decision":"jev-latest"}
+{"goal":{"relation":"可进入","args":["小林","北馆"]},"proof":true,"text":"[\"supported\", true, 0.74, [22, 25]]","correct":true}
+{"goal":{"relation":"可查阅","args":["小林","北馆档案"]},"proof":true,"text":"[\"supported\",true,0.422,[22,25,28]]","correct":true}
+{"goal":{"relation":"状态","args":["乙室","亮灯"]},"proof":true,"text":"[\"unknown\",false,null,[]]","correct":true}
+{"goal":{"relation":"喜欢","args":["小荷","梨"]},"proof":true,"text":"[\"unknown\",false,null,[]]","correct":true}
+{"goal":{"relation":"喜欢","args":["小青","咖啡"]},"proof":true,"text":"[\"supported\",true,0.8,[39]]","correct":true}
+{"goal":{"relation":"适合","args":["小青","咖啡体验课"]},"proof":true,"text":"[\"supported\",true,null,[39,44]]","correct":true}
+{"goal":{"relation":"状态","args":["南馆","开放"]},"proof":true,"text":"[\"refuted\",true,0.6,[46]]","correct":true}
+{"goal":{"relation":"赞同","args":["小白",{"relation":"喜欢","args":["小荷","梨"],"confidence":1}]},"proof":true,"text":"[\"supported\",true,0.35,[54]]","correct":true}
+{"logic":8,"proof":8,"interpretation":8,"errors":0,"degraded":0}

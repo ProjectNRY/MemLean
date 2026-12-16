@@ -8,6 +8,7 @@ import { Memory } from '@nyirusu/memlean/memory'
 
 for (const key of ['BASELIB','IMPORTS','EMBEDDING_URL','DECISION_URL']) delete process.env['MEMLEAN_' + key]
 const dir = mkdtempSync(join(tmpdir(), 'memlean-iterate-'))
+process.env.MEMLEAN_KNOWLEDGE_DIR = join(dir, 'knowledge')
 const path = join(dir, 'memory.sqlite')
 const m = new Memory(path)
 const db = new DatabaseSync(path)
@@ -55,7 +56,8 @@ try {
     event:'S'+i, when:'T'+i, what:'msg'+(42+i)+'#3' }})
   const extra = measure(library.path)
   console.table({initial:before, repeated100:after, distinct100:extra})
-  assert.equal(extra.propositions-after.propositions,400)
+  // Four report links and two reusable category records per new event and original.
+  assert.equal(extra.propositions-after.propositions,600)
   const report = m.remember({ ...card, negated:true, agent, confidence:0.95 })
   const denied = report.id
   grant(denied,4,true)

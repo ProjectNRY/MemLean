@@ -12,7 +12,7 @@ export function defineRelation<L extends Parameter, R extends Parameter>(id: str
     throw TypeError('需要主语和宾语的类型')
   validate(id, left, right)
   return Object.freeze({
-    id, signature: Object.freeze([left, right] as const), meaning: definition(id).meaning,
+    id: predicate.id, signature: Object.freeze([left, right] as const), meaning: definition(id).meaning,
     apply(args: readonly [Endpoint<L>, Endpoint<R>], confidence?: number) {
       if (args.length !== 2 || args.some((a,i) => (a.kind === 'Entity' ? 'Entity' : 'Proposition') !== (i ? right : left)))
         throw TypeError(id + ' 需要 (' + left + ', ' + right + ')')

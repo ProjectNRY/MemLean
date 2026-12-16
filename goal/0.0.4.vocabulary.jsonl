@@ -1,0 +1,23 @@
+{"model":"text-embedding-3-small","local":["买下","租用","借走","持有","借出","归还"],"limit":3}
+{"query":"觉得","expected":"认为","match":"alias","results":["认为","持有","赞同"]}
+{"query":"赞成","expected":"赞同","match":"alias","results":["赞同","反对","归还"]}
+{"query":"发生于","expected":"发生在","match":"alias","results":["发生在","时间","地点"]}
+{"query":"购买","expected":"买下","match":"embedding","results":["买下","持有","租用"]}
+{"query":"租借","expected":"租用","match":"embedding","results":["租用","借出","借走"]}
+{"query":"某人发表了这句话","expected":"曾说过","match":"embedding","results":["曾说过","反对","赞同"]}
+{"query":"转述他人的话","expected":"曾说过","match":"embedding","results":["曾说过","反对","借出"]}
+{"query":"个人的主观看法","expected":"认为","match":"embedding","results":["认为","赞同","反对"]}
+{"query":"两个条件不能并存","expected":"互斥","match":"embedding","results":["互斥","且","或"]}
+{"query":"某个事情出现的场所","expected":"地点","match":"embedding","results":["地点","发生在","时间"]}
+{"query":"只在这段时间有效","expected":"限定","match":"embedding","results":["限定","状态","且"]}
+{"query":"格外、有些、非常","expected":"程度","match":"embedding","results":["程度","特征","蕴含"]}
+{"query":"有其一就够了","expected":"或","match":"embedding","results":["或","等价","蕴含"]}
+{"query":"由前者可以推得后者","expected":"蕴含","match":"embedding","results":["前提","蕴含","等价"]}
+{"query":"暂时处境","expected":"状态","match":"embedding","results":["状态","租用","归还"]}
+{"query":"一件东西有什么特点","expected":"特征","match":"embedding","results":["特征","程度","或"]}
+{"query":"充分条件","expected":"蕴含","match":"alias","results":["蕴含","等价","前提"]}
+{"query":"必要条件","expected":"前提","match":"alias","results":["前提","蕴含","等价"]}
+{"query":"只要满足 A 就有 B","expected":"蕴含","match":"embedding","results":["前提","蕴含","或"]}
+{"query":"只有具备 A 才会有 B","expected":"前提","match":"embedding","results":["前提","蕴含","或"]}
+{"query":"只在某个范围成立","expected":"限定","match":"embedding","results":["或","限定","且"]}
+{"query":"从结论反推必须具备的条件","expected":"前提","match":"embedding","results":["蕴含","前提","等价"]}

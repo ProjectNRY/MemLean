@@ -7,7 +7,7 @@ export function grams(text: string) {
   return new Set(chars.length < 2 ? chars : chars.slice(1).map((c, i) => chars[i] + c))
 }
 
-type Variant = { id: number; confidence?: number; negated: boolean }
+type Variant = { id: number; confidence: number; negated: boolean }
 export type Group = {
   id: number; key: string; atom: Proposition; variants: Variant[]
   complementary: boolean
@@ -27,7 +27,7 @@ export function describe(arg: Argument): string | object {
 
 function render(arg: Argument): string {
   if (arg.kind === 'Entity') return arg.id
-  const score = arg.confidence === undefined ? '' : '（置信度 ' + arg.confidence + '）'
+  const score = arg.confidence === 1 ? '' : '（置信度 ' + arg.confidence + '）'
   const args = arg.args.map(value => value.kind === 'Entity' ? value.id : '「' + render(value) + '」')
   const text = args[0] + ' ' + arg.relation.id + ' ' + args[1] + score
   return arg.negated ? '并非「' + text + '」' : text
@@ -60,12 +60,11 @@ export class Catalog {
         this.skipped++
         continue
       }
-      const { confidence, ...rest } = value
       const body = key(value)
       const group = touched.get(body) ?? {
-        atom: { ...rest, negated:false }, variants: [...(this.groups.get(body)?.variants ?? [])],
+        atom: { ...value, confidence:1, negated:false }, variants: [...(this.groups.get(body)?.variants ?? [])],
       }
-      group.variants.push({ id, negated:value.negated, confidence })
+      group.variants.push({ id, negated:value.negated, confidence:value.confidence })
       touched.set(body, group)
     }
     for (const [body, {atom, variants}] of touched) {

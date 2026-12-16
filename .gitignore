@@ -9,6 +9,7 @@ data/
 .env.local
 *.sqlite
 *.sqlite-*
-*.sqlite.lean/
+/knowledge/Private_*_*.lean
+/knowledge/Private_*.lean.*.tmp
 /paper_raw/
 /paper/**/*.tex

@@ -1,6 +1,7 @@
+import './knowledge.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
@@ -57,7 +58,8 @@ test('only the submitted P2 admits P1, with no grant required and no side effect
   }
   assert.equal(count(),total)
   m.remember({...A,source:{...origin,event:'发言002',when:'T1',what:'msg55'}})
-  assert.equal(count()-total,4)
+  // Occurrence, time, original, manner and the two new category records.
+  assert.equal(count()-total,6)
   assert.equal((await inspect()).sources.reports.length,2)
 })
 
@@ -205,6 +207,126 @@ test('removing one source rebuilds an adopted proof along an independent path', 
   assert.equal((await prove(A)).status,'supported')
 })
 
+// All three rules have a separate attitude by the reviewer. Only the
+// original endorsement of A can start the cycle A → B → C → A.
+function adoptedCycle(t) {
+  const setupResult = setup(t)
+  const {put,consolidate,db} = setupResult
+  const a = put(A), ab = put({...B,when:A}), bc = put({...C,when:B}), ca = put({...A,when:C})
+  const tasks = consolidate({include:[a,ab,bc,ca]}).tasks.filter(item=>item.kind==='belief')
+  assert.equal(tasks.length,2)
+  assert.equal(consolidate({adopt:tasks.map(item=>item.key)}).adopted,2)
+  const proof = db.prepare('SELECT opinion,key,evidence FROM proofs WHERE reviewer=? ORDER BY goal_id')
+  const [b,c] = proof.all(reviewer)
+  assert.deepEqual(JSON.parse(b.evidence),[a,ab])
+  assert.deepEqual(JSON.parse(c.evidence),[a,ab,bc])
+  const denial = put({...A,negated:true,source:origin})
+  return { ...setupResult, a, ab, bc, ca, b, c, denial, repair:{opinion:denial,side:'lean'} }
+}
+
+test('repair cannot bootstrap A from its own adopted B or C before resolution, even across restart', async t => {
+  const {m,path,a,b,c,denial,repair,consolidate,prove} = adoptedCycle(t)
+  const spill = consolidate({repair,include:[b.opinion]})
+  assert.equal(spill.active,3)
+  assert.deepEqual(spill.blocked.map(x=>[x.opinion,x.reason]),[[b.opinion,'lost_support']])
+  assert.deepEqual(spill.pending.map(x=>x.opinion),[a,denial])
+  assert.deepEqual(spill.returned.map(x=>x.reason),['lost_support','lost_support'])
+  assert.doesNotMatch(readFileSync(spill.library.path,'utf8'),/theorem belief_/)
+  const other = new Memory(path)
+  try {
+    const again = other.cognize({reviewer,include:[c.opinion,b.opinion]})
+    assert.deepEqual(again.blocked.map(x=>x.reason),['lost_support','lost_support'])
+    assert.deepEqual(again.returned,spill.returned)
+    assert.equal(again.library,undefined)
+    assert.equal((await prove(A)).status,'unknown')
+    assert.throws(()=>m.check({belief:true,premises:[{reviewer,key:b.key}],goal:A}),/信念不存在/)
+    const corrected = other.cognize({reviewer,include:[denial]})
+    assert.deepEqual(corrected.blocked,[])
+    assert.deepEqual(corrected.pending,[])
+    assert.deepEqual(corrected.returned,spill.returned)
+  } finally { other.close() }
+  assert.equal((await prove(A)).status,'refuted')
+  assert.equal((await prove(B)).status,'unknown')
+  const retry = consolidate({include:[b.opinion]})
+  assert.equal(retry.blocked[0].reason,'inference_conflict')
+  assert.deepEqual(retry.blocked[0].conflicts[0].verification.negative.steps,[denial])
+  assert.equal((await prove(A)).status,'refuted')
+})
+
+test('a pending correction cannot be preempted by another spelling or a new route to A', async t => {
+  const {a,b,denial,repair,consolidate,put,prove} = adoptedCycle(t)
+  consolidate({repair})
+  const another = put(B)
+  assert.notEqual(another,b.opinion)
+  const d = put(D), db = put({...B,when:D})
+  const next = consolidate({include:[another,d,db]})
+  assert.deepEqual(next.blocked.map(x=>[x.opinion,x.reason]),[[another,'repair_pending'],[db,'repair_pending']])
+  assert.deepEqual(next.blocked.map(x=>x.via),[[denial],[denial]])
+  assert.deepEqual(next.changes.map(x=>x.opinion),[d])
+  assert.equal((await prove(A)).status,'unknown')
+  assert.equal((await prove(D)).status,'supported')
+  const fixed = consolidate({include:[b.opinion,denial]})
+  assert.equal(fixed.changes.find(x=>x.opinion===a).state,'superseded')
+  assert.equal(fixed.blocked[0].reason,'inference_conflict')
+  assert.deepEqual(fixed.pending.map(x=>[x.opinion,x.reason]),[[another,'inference_conflict'],[db,'inference_conflict']])
+  assert.deepEqual((await prove(A)).negative.steps,[denial])
+})
+
+test('reinstating the original root replays derived opinions without making them inputs', async t => {
+  const {m,a,ab,bc,b,c,denial,repair,consolidate,prove,endorse} = adoptedCycle(t)
+  endorse(a,{priority:3})
+  endorse(denial)
+  consolidate({repair})
+  const restored = consolidate({resolve:true,include:[b.opinion,c.opinion]})
+  assert.deepEqual(restored.blocked,[])
+  assert.deepEqual(restored.returned,[])
+  assert.equal(restored.active,4)
+  assert.deepEqual((await prove(C)).positive.steps,[a,ab,bc])
+  assert.deepEqual(m.check({belief:true,premises:[{reviewer,key:b.key}],goal:B}).positive.steps,[a,ab])
+})
+
+test('replacement of a proof opinion does not turn the previous output into a new root', async t => {
+  const {put,consolidate,prove,db,endorse} = setup(t)
+  const a = put(A), ab = put({...B,when:A})
+  const task = consolidate({include:[a,ab]}).tasks.find(t=>t.kind==='belief')
+  consolidate({adopt:[task.key]})
+  const saved = db.prepare('SELECT opinion FROM proofs WHERE reviewer=?')
+  const old = saved.get(reviewer).opinion
+  const current = put(B)
+  assert.equal(consolidate({include:[current]}).adopted,1)
+  assert.notEqual(old,current)
+  assert.equal(saved.get(reviewer).opinion,current)
+  const denial = put({...A,negated:true})
+  consolidate({repair:{opinion:denial,side:'lean'}})
+  consolidate({include:[denial]})
+  endorse(old,{force:true})
+  const replays = consolidate({include:[old,current]})
+  assert.deepEqual(replays.blocked.map(x=>x.reason),['lost_support','lost_support'])
+  assert.equal((await prove(B)).status,'unknown')
+  const d = put(D), dbRule = put({...B,when:D})
+  const rebuilt = consolidate({include:[old,d,dbRule]})
+  assert.deepEqual(rebuilt.blocked,[])
+  assert.deepEqual(rebuilt.returned,[])
+  assert.deepEqual((await prove(B)).positive.steps,[d,dbRule])
+})
+
+test('resolving another dispute cannot restore a contested root indirectly', async t => {
+  const {put,consolidate,prove} = setup(t)
+  const a = put(A), d = put(D)
+  consolidate({include:[a,d]})
+  const noA = put({...A,negated:true}), noD = put({...D,negated:true})
+  consolidate({repair:{opinion:noA,side:'lean'}})
+  consolidate({repair:{opinion:noD,side:'lean'}})
+  const rule = put({...A,when:D})
+  assert.equal(consolidate({include:[rule]}).active,1)
+  const blocked = consolidate({include:[d]})
+  assert.deepEqual(blocked.blocked,[{opinion:d,reason:'repair_pending',via:[noA]}])
+  assert.equal((await prove(A)).status,'unknown')
+  assert.deepEqual(consolidate({include:[noA,noD]}).pending,[])
+  assert.equal((await prove(A)).status,'refuted')
+  assert.equal((await prove(D)).status,'refuted')
+})
+
 test('Lean arbitrates within an issuer, across levels, and leaves peers unresolved', () => {
   const a = {issuer:'甲',priority:3,time:1}
   assert.equal(decideAuthority([a,{...a,time:2}]),1)
@@ -236,7 +358,7 @@ test('ordinary acceptance verifies both the proof and the proposed probability, 
   const library = m.query({library:true,agent}).records
   assert.equal(library.filter(row=>row.kind==='input').length,3)
   assert.equal(library.find(row=>row.kind==='proof').key,result.personal[0].key)
-  assert.deepEqual(m.query({library:true,agent:'其他人'}).records,[])
+  assert.deepEqual(m.query({library:true,agent:'其他人'}).records,m.query({library:true}).records)
 })
 
 test('explicit Lean repair of a derived goal releases terminal steps and leaves shared antecedents intact', async t => {
@@ -298,32 +420,32 @@ test('authorized estimates cannot conceal an incompatible conditional derivation
 })
 
 test('a changed public premise is reported on contact and stays read-only through repair', async t => {
-  const {path,put,endorse,consolidate} = setup(t)
-  const a = put(A)
-  endorse(a)
-  const {library} = consolidate({include:[a]})
   const old = { ...process.env }
   try {
+    process.env.MEMLEAN_COMMONLIB = '0'
+    const {path,put,endorse,consolidate} = setup(t)
+    const west = { relation:'升起于', args:['太阳','西边'] }
+    const a = put(west)
+    endorse(a)
+    const {library} = consolidate({include:[a]})
     process.env.MEMLEAN_IMPORTS = library.path
     assert.throws(()=>new Memory(path),/独立前提/)
     delete process.env.MEMLEAN_IMPORTS
-    const lib = path+'.json'
-    writeFileSync(lib,JSON.stringify({ name:'test', axioms:[{id:'opposite',...A,negated:true}] }))
-    process.env.MEMLEAN_BASELIB = lib
+    delete process.env.MEMLEAN_COMMONLIB
     const fresh = new Memory(path)
     try {
       assert.equal(fresh.cognize({reviewer,resolve:true}).active,1)
-      const conflict = await fresh.recall({agent,goal:A,query:'Alice'})
+      const conflict = await fresh.recall({agent,goal:west,query:'太阳'})
       assert.equal(conflict.findings[0].reason,'fixed_library')
       assert.equal(conflict.verification.status,'conflict')
       const result = fresh.cognize({reviewer,repair:{opinion:a,side:'lean'}})
       assert.equal(result.active,0)
       assert.equal(result.pending[0].reason,'lean_repair')
       assert.equal(result.library.entries,0)
-      assert.equal((await fresh.recall({agent,goal:A,query:'Alice'})).verification.status,'refuted')
+      assert.equal((await fresh.recall({agent,goal:west,query:'太阳'})).verification.status,'refuted')
     } finally { fresh.close() }
   } finally {
-    for (const k of ['MEMLEAN_BASELIB','MEMLEAN_IMPORTS']) {
+    for (const k of ['MEMLEAN_COMMONLIB','MEMLEAN_IMPORTS']) {
       if (old[k]===undefined) delete process.env[k]
       else process.env[k]=old[k]
     }

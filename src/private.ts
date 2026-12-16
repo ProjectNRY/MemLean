@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { saved } from './cognize.js'
-import { canonical, check, not, recipe, type Prior, type Proposition } from './index.js'
-import type { Beliefs } from './beliefs.js'
+import { baseLibrary, canonical, check, commonLibrary, not, recipe, type LibraryData, type Proposition } from './index.js'
+import { Beliefs, type Entry } from './beliefs.js'
 import { digest, type Graph } from './storage.js'
 
 // Lean identifiers are always generated. Only string literals contain user data.
@@ -22,12 +22,26 @@ function score(s: string) {
   return `⟨mkRat ${digits}${'0'.repeat(Math.max(0, -n))} 1${'0'.repeat(Math.max(0, n))}, by decide⟩`
 }
 
-// Generate a DAG of Lean definitions, one named proof per accepted
-// derivation, and a public list of the chosen priors and ground rules.
-export function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string, exportInputs?: number[]) {
-  const module = 'Private_' + digest(reviewer).slice(0, 24)
+export function privateName(reviewer: string) {
+  return 'Private_' + digest(reviewer).slice(0, 24)
+}
+
+// The file stem is also a directly importable Lean module. Give each
+// database its own name so copies and separate writers cannot collide.
+export function programName(graph: Graph, reviewer: string, selection = false) {
+  const file = graph.db.location()
+  const owner = privateName(reviewer)
+  if (!file) return owner
   const origin = graph.db.prepare('SELECT token FROM library_origin').get()!.token
-  const code = ['-- MemLean origin ' + origin, 'import MemLean.PrivateLib', '', 'open MemLean MemLean.Core.BaseLib MemLean.PrivateLib', 'namespace ' + module,
+  return owner + '_' + digest(file + '\0' + origin).slice(0,16) + (selection ? '_export' : '')
+}
+
+// Keep the signed inputs self-contained, before the derived proofs.
+function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string,
+  exportInputs?: number[], inputsOnly = false) {
+  const module = programName(graph, reviewer, !!exportInputs)
+  const origin = graph.db.prepare('SELECT token FROM library_origin').get()!.token
+  const code = ['-- MemLean origin ' + origin, 'import MemLean.Core.BaseLib', '', 'open MemLean MemLean.Core.BaseLib', 'namespace ' + module,
     'set_option maxRecDepth 4096', 'set_option maxHeartbeats 2000000', '']
   const nodes = new Map<string, string>()
   const symbols = new Map<string,string>()
@@ -45,21 +59,25 @@ export function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string, 
     const known = nodes.get(key)
     if (known) return known
     const args = p.args.map(a => a.kind === 'Entity' ? '(.entity ' + symbol('Entity', a.id) + ')' : '(.proposition ' + term(a) + ')')
-    const c = p.confidence === undefined ? 'none' : `(some ${score(String(p.confidence))})`
+    const c = p.confidence === 1 ? 'Confidence.one' : score(String(p.confidence))
     const expr = `.triple ${args[0]} ${symbol('Relation', p.relation.id)} ${args[1]} ${c} ${p.negated}`
     const name = 'p' + nodes.size
     code.push(`def ${name} : Proposition := ${expr}`)
     nodes.set(key, name)
     return name
   }
-  const entries: string[] = []
+  const inputs: string[] = []
   const active = beliefs.localIds()
   const selection = exportInputs ? new Set(exportInputs) : active
   for (const id of selection) {
     if (!active.has(id)) throw Error('只能导出已生效的私人前提')
-    entries.push(`given "input_${id}" ${term(beliefs.entry(id).value)}`)
+    inputs.push(`given "input_${id}" ${term(beliefs.entry(id).value)}`)
   }
-  for (const b of saved(graph, beliefs, reviewer)) {
+  code.push('', 'def inputs : Library where', '  owner := ⟨' + literal(reviewer) + '⟩',
+    '  entries := [' + (inputs.length ? '\n    ' + inputs.join(',\n    ') : '') + ']', '')
+  const header = code.join('\n')
+  const derived: string[] = []
+  for (const b of inputsOnly ? [] : saved(graph, beliefs, reviewer)) {
     const target = b.verification.positive ? b.goal : not(b.goal)
     const goal = term(target)
     const sources = b.sources.map(id => beliefs.entry(id))
@@ -67,26 +85,56 @@ export function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string, 
     const context = 'sources_' + b.key
     const theorem = 'belief_' + b.key
     code.push(`def ${context} : List Proposition := [${args.join(', ')}]`)
+    const scoped = target.relation.id === '限定'
     const proof = recipe(sources.map(s => s.value), target).replace(/#(\d+)/g, (_, i) =>
-      `(useSource ${context} ${args[Number(i)]} ${i} rfl)`)
-    code.push(`theorem ${theorem} : Derivable (${context}.map logical) (logical ${goal}) :=\n  ${proof}`)
+      scoped ? `(Qualification.useInstance ${context} ${goal} ${i} (by decide))`
+        : `(useSource ${context} ${args[Number(i)]} ${i} rfl)`)
+    const hypotheses = scoped ? `Qualification.hypotheses ${context} ${goal}` : `${context}.map logical`
+    code.push(`theorem ${theorem} : Derivable (${hypotheses}) (logical ${goal}) :=\n  ${proof}`)
     const priors = sources.some(s => s.prior) ? sources.map(({ prior }) =>
       prior ? `some ⟨${score(prior[0])}, ${score(prior[1])}⟩` : 'none') : []
-    entries.push(`⟨"${b.key}", ${goal}, ${context}, ${theorem}, [${priors.join(', ')}]⟩`)
+    derived.push(`⟨"${b.key}", ${goal}, ${context}, ${theorem}, [${priors.join(', ')}]⟩`)
   }
-  code.push('', 'def library : List Entry := [', '  ' + entries.join(',\n  '), ']', 'end ' + module, '')
+  code.push('', 'def library : Library := ' + (derived.length ?
+    '{ inputs with entries := inputs.entries ++ [\n  ' + derived.join(',\n  ') + '\n] }' :
+    'inputs'), 'end ' + module, '')
   const source = code.join('\n')
-  const file = graph.db.location()
-  return { module, path: file ? join(file + '.lean', module + '.lean') : null, entries: entries.length, source }
+  const knowledge = process.env.MEMLEAN_KNOWLEDGE_DIR || fileURLToPath(new URL('../knowledge/', import.meta.url))
+  const path = graph.db.location() ? resolve(knowledge, module + '.lean') : null
+  return { module, path, entries: inputs.length + derived.length, source, header }
 }
 
-export function writeModule({ source, ...info }: ReturnType<typeof privateModule>) {
+export type LocalProgram = { fingerprint:string; inputs:Entry[] }
+
+function compile(module:string, source:string, count:number, cached?:LocalProgram): LocalProgram {
+  const fingerprint = digest(source)
+  if (fingerprint === cached?.fingerprint) return cached
+  const replay = importModule(module + '.lean', source)
+  if (replay.entries.length !== count) throw Error('导出的条目数不一致')
+  const inputs = replay.entries.flatMap(({id, value}) => {
+    const key = id.split(':')[2]
+    return /^input_[1-9]\d*$/.test(key) ? [{id:Number(key.slice(6)), value}] : []
+  })
+  return { fingerprint, inputs }
+}
+
+// A local DB links signed inputs to their sources. Recompile only the exact
+// generated input declarations. Never execute a file discovered next to SQL.
+// Derived proofs are replayed separately against the current public premises.
+export function localProgram(graph: Graph, reviewer: string, rows: Entry[]): LocalProgram {
+  const direct = new Beliefs().withActive(rows)
+  const expected = privateModule(graph, direct, reviewer, undefined, true)
+  const file = expected.path
+  if (!file || !existsSync(file) || !readFileSync(file,'utf8').startsWith(expected.header))
+    throw Error('本地私人库缺失或与来源不符，请核对后用 Cognize 的 exportLibrary 重建')
+  return compile(expected.module, expected.source, expected.entries)
+}
+
+function publish({ source, header, ...info }: ReturnType<typeof privateModule>, cached?:LocalProgram) {
   const { path } = info
-  if (path && existsSync(path) && readFileSync(path, 'utf8') === source) return info
-  // Check the actual Lean module and recompute numerical proofs before publication.
-  const replay = importModule(info.module + '.lean', source)
-  if (replay.length !== info.entries) throw Error('导出的条目数不一致')
-  if (!path) return { ...info, source }
+  const program = compile(info.module, source, info.entries, cached)
+  if (!path) return { library:{ ...info, source }, program }
+  if (existsSync(path) && readFileSync(path, 'utf8') === source) return { library:info, program }
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const stage = path + '.' + process.pid + '.tmp'
   try {
@@ -95,7 +143,37 @@ export function writeModule({ source, ...info }: ReturnType<typeof privateModule
   } finally {
     rmSync(stage, { force: true })
   }
-  return info
+  return { library:info, program }
+}
+
+export function writeModule(graph: Graph, beliefs: Beliefs, reviewer: string, exportInputs?: number[], cached?:LocalProgram) {
+  // A selective export must not replace the author's working program.
+  const selected = exportInputs && publish(privateModule(graph, beliefs, reviewer, exportInputs))
+  const full = publish(privateModule(graph, beliefs, reviewer), cached)
+  return { library:selected?.library ?? full.library, program:full.program }
+}
+
+function readLibrary(module: string, data: LibraryData) {
+  const owner = data.owner
+  if (!owner.trim() || owner.length > 128 || /\p{Cc}/u.test(owner)) throw Error('库缺少主体')
+  if (module.startsWith('Private_') && !module.startsWith(privateName(owner))) throw Error('私人模块与主体不匹配')
+  const entries = data.entries.map(row => {
+    const value = canonical(row.value)
+    check([], value)
+    return { id: 'lib:' + module + ':' + row.key, value, prior: row.prior }
+  })
+  const catalog = data.entities && data.relations && {
+    module, owner, entities:data.entities, relations:data.relations, declarations:data.declarations ?? [], propositions:entries.length,
+  }
+  return { owner, entries, catalog }
+}
+
+export function builtInBase() {
+  return readLibrary('BaseLib', baseLibrary())
+}
+
+export function builtInCommon() {
+  return readLibrary('CommonLib', commonLibrary())
 }
 
 // Only operator-configured, trusted Lean source files can be compiled.
@@ -122,17 +200,11 @@ export function importModule(path: string, generated?: string) {
       cwd: tmp, env, windowsHide: true, timeout: 60000, encoding: 'utf8', maxBuffer: 16 << 20, stdio: 'pipe',
     })
     run('-o', module + '.olean', name)
-    writeFileSync(join(tmp, 'Load.lean'), `import ${module}\ndef main : IO Unit := MemLean.PrivateLib.emit ${module}.library\n`)
-    const data: { key: string; value: Proposition; prior?: Prior }[] = JSON.parse(run('--run', 'Load.lean'))
-    return data.map(row => {
-      const value = canonical(row.value)
-      check([], value)
-      return { id: 'lib:' + module + ':' + row.key, value, prior: row.prior }
-    })
+    writeFileSync(join(tmp, 'Load.lean'), `import ${module}\ndef main : IO Unit := MemLean.Core.BaseLib.Library.emit ${module}.library ${generated === undefined}\n`)
+    return readLibrary(module, JSON.parse(run('--run', 'Load.lean')))
   } catch (err) {
     const detail = err as { stdout?: string; message: string }
-    const label = module.startsWith('Public_') ? '公共库' : '私人库'
-    throw Error('导入' + label + '失败 ' + module + '。请检查 Lean ' + version + ' 和模块定义。' + (detail.stdout || detail.message))
+    throw Error('导入私人库失败 ' + module + '。请检查 Lean ' + version + ' 和模块定义。' + (detail.stdout || detail.message))
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

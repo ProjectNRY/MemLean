@@ -1,4 +1,4 @@
-import MemLean.Search
+import MemLean.Core.BaseLib.Relations
 
 
 namespace MemLean.Core.BaseLib

@@ -11,8 +11,7 @@ export function compareEntries(candidate: Proposition, entries: Entry[]) {
 // Ignore polarity and only the outer score when looking up BOTH sides.
 // Quotes are opaque. The index only selects premises, Lean derives all answers.
 function subject(value: Proposition): Proposition {
-  const { confidence, ...body } = value
-  return { ...body, negated:false }
+  return { ...value, confidence:1, negated:false }
 }
 
 export function connective(value: Proposition) {
@@ -23,9 +22,21 @@ export function connective(value: Proposition) {
   if (['implies', 'equivalent', 'excludes', 'conjunction', 'disjunction'].includes(m)) return { kind:m, left, right }
 }
 
-// Include every reachable subformula, but never descend into quotations.
+// Scope inspection is for candidate selection only. Include the body,
+// possible scoped rules and exclusions on the guards. Do not open quotations.
+function qualified(p: Proposition) {
+  const [body, guard] = p.args
+  if (definition(p.relation.id).meaning === 'qualifies' && body.kind === 'Apply') return { body, guard }
+}
+
 function* components(p: Proposition): Generator<Proposition> {
   yield p
+  const scope = qualified(p)
+  if (scope) {
+    yield* components(scope.body)
+    if (scope.guard.kind === 'Apply') yield* components(scope.guard)
+    return
+  }
   const link = connective(p)
   if (!link) return
   yield* components(link.left)
@@ -36,8 +47,8 @@ export function key(value: Proposition) {
   return JSON.stringify(subject(value))
 }
 
-export function evaluate(rows: Entry[], goal: Proposition) {
-  const answer = assess(rows.map(r => r.value), goal, rows.some(r => r.prior) ? rows.map(r => r.prior) : undefined)
+export function evaluate(rows: Entry[], goal: Proposition, checkEstimate = false) {
+  const answer = assess(rows.map(r => r.value), goal, rows.some(r => r.prior) ? rows.map(r => r.prior) : undefined, checkEstimate)
   return mapEvidence(rows, answer)
 }
 
@@ -125,7 +136,16 @@ export class Beliefs {
       if (!rows.includes(row)) rows.push(row)
       this.index.set(k, rows)
     }
-    add(value, false)
+    const scope = qualified(value)
+    // A later premise may complete a path to an existing scoped conclusion.
+    add(value, !!scope)
+    if (scope && !value.negated) {
+      for (const p of components(scope.body)) add(p, false)
+      const rule = connective(scope.body)
+      if (rule?.kind === 'implies') {
+        add({ ...value, args:[rule.right, scope.guard] }, true)
+      }
+    }
     if (link) {
       for (const p of components(link.right)) add(p, true)
       if (link.kind !== 'implies') for (const p of components(link.left)) add(p, true)
@@ -140,12 +160,14 @@ export class Beliefs {
     const sides = [verification.positive, verification.negative]
     if (!sides.some(p => p && p.steps.length >= (direct ? 1 : 2))) return
     const sources = [...new Set(sides.flatMap(s => s ? [...s.steps, ...s.supplemental, ...s.blockers] : []))]
+    // Depth is derived from the same proof. Adding its display field must
+    // not invalidate previously selected proofs or their review keys.
     const key = createHash('sha256').update(JSON.stringify([
       'belief-v1', goal, verification, sources.map(id => {
         const row = this.entry(id)
         return row.prior ? [row.value, row.prior] : row.value
       }),
-    ])).digest('hex').slice(0, 32)
+    ], (field, value) => field === 'inferenceSteps' ? undefined : value)).digest('hex').slice(0, 32)
     return { key, goal, verification, sources }
   }
 
@@ -165,14 +187,14 @@ export class Beliefs {
   }
 
   estimates(goal: Proposition) {
-    return (this.index.get(key(goal)) ?? []).filter(({value}) => {
-      return !connective(value) && value.confidence !== undefined
-    })
+    const k = key(goal)
+    return (this.index.get(k) ?? []).filter(({value, prior}) =>
+      key(value) === k && !connective(value) && (!prior || prior[0] === prior[1]))
   }
 
   // Include counterevidence at every step, independent of retrieval rank or hops.
   // A partial proof could conceal a contradiction, so never truncate premises.
-  verify(goal: Proposition, omitDirect = false) {
+  verify(goal: Proposition, { omitDirect = false, checkEstimate = false } = {}) {
     const first = key(goal)
     const needed = new Set([...components(goal)].map(key))
     const visited = new Set<Entry>()
@@ -183,9 +205,8 @@ export class Beliefs {
         visited.add(row)
         const link = connective(row.value)
         if (omitDirect && key(row.value) === first && !link) continue
-        if (rows.length >= 128) return { status: 'incomplete', reliable: false } as const
         rows.push(row)
-        if (link) for (const p of components(row.value)) needed.add(key(p))
+        if (link || qualified(row.value)) for (const p of components(row.value)) needed.add(key(p))
       }
     }
     try {
@@ -193,10 +214,10 @@ export class Beliefs {
         if (typeof a === 'number') return typeof b === 'number' ? a - b : -1
         return typeof b === 'number' ? 1 : a < b ? -1 : a > b ? 1 : 0
       })
-      return evaluate(rows, goal)
+      return evaluate(rows, goal, checkEstimate)
     } catch (error) {
       if (!(error instanceof RangeError)) throw error
-      return { status: 'incomplete', reliable: false } as const
+      return { status: 'incomplete', reason: 'request_limit', reliable: false } as const
     }
   }
 }
