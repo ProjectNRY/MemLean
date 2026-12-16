@@ -9,8 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { Memory, remember } from '../dist/memory.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'memlean-eval-'))
+process.env.MEMLEAN_KNOWLEDGE_DIR = join(dir, 'knowledge')
 const db = join(dir, 'eval.sqlite')
-const library = fileURLToPath(new URL('../knowledge/example.json', import.meta.url))
 // Pass the file path to the MCP child. Never copy credentials into OpenCode's
 // config, command-line arguments or evaluation output.
 const envFile = fileURLToPath(new URL('../.env', import.meta.url))
@@ -20,7 +20,7 @@ const useEnv = !process.argv.includes('--lexical') && existsSync(envFile)
 const settings = useEnv ? configFile : {}
 const envArgs = useEnv ? ['--env-file=' + envFile] : []
 const mcpEnv = path => ({
-  MEMLEAN_DB: path, MEMLEAN_BASELIB: '', MEMLEAN_IMPORTS: '',
+  MEMLEAN_DB: path, MEMLEAN_KNOWLEDGE_DIR: process.env.MEMLEAN_KNOWLEDGE_DIR, MEMLEAN_COMMONLIB: '1', MEMLEAN_IMPORTS: '',
   ...(!useEnv && { MEMLEAN_EMBEDDING_URL: '', MEMLEAN_DECISION_URL: '' }),
 })
 const config = {
@@ -32,10 +32,9 @@ const config = {
   },
 }
 const reviewer = '小澄'
-// The tool accepts an omitted polarity and an explicit false identically,
-// including inside a quotation. Preserve every other field and every true.
+// Compare normalized defaults at every level, including quoted statements.
 const canonicalGoal = goal => JSON.parse(JSON.stringify(goal, (key, v) =>
-  key === 'negated' && v === false ? undefined : v))
+  (key === 'negated' && v === false) || (key === 'confidence' && v === 1) ? undefined : v))
 const sameGoal = (actual, expected) => !!actual &&
   isDeepStrictEqual(canonicalGoal(actual), canonicalGoal(expected))
 const ids = [null]
@@ -102,13 +101,176 @@ async function ask(instruction) {
   const events = await runOpenCode(instruction)
   const calls = events.filter(e => e.type === 'tool_use' && e.part.tool === 'memlean_Recall')
   const call = calls[0]?.part.state
-  if (calls.length !== 1 || call.status !== 'completed') throw Error('expected exactly one successful Recall')
+  if (calls.length !== 1 || call.status !== 'completed') throw Error('expected one successful Recall, calls=' + calls.length + ', status=' + (call?.status ?? 'missing'))
   const text = events.filter(e => e.type === 'text').map(e => e.part.text).join('').trim()
   const result = JSON.parse(call.output)
   if (result.warnings?.some(w => w.endsWith('_unavailable') || (settings.MEMLEAN_EMBEDDING_URL && w === 'lexical_only'))) {
     scores.degraded++
   }
   return { input: call.input, result, text }
+}
+
+// Observe free-form writes. Compare tool inputs with the graph: the agent
+// shorthand and inline quotations can both produce nested propositions.
+async function decompose(group) {
+  const familiar = [
+    ...Array(3).fill(['Alice 很笨。', 'Bob 认为 Alice 很笨。']).flat(),
+    'Bob 有八成把握认为 Alice 有点笨。',
+    'Bob 不认为 Alice 很笨。',
+    'Bob 认为 Alice 不笨。',
+    'Bob 认为 Alice 很笨，Carol 也认为 Alice 很笨。',
+    'Bob 认为 Alice 很笨，Carol 认为 Alice 有点笨。',
+    'Carol 认为 Bob 认为 Alice 很笨。',
+    '小林觉得这台风扇特别吵。',
+  ]
+  // These sentences get the same user instruction, with no examples or
+  // answer keys. Include pairs differing only in scope or direction.
+  const transfer = [
+    '唐宁做事非常细心。',
+    '小秋现在有点饿。',
+    '在陈梨看来，唐宁相当细心。她对此有七成把握。',
+    '陈梨不认为唐宁喜欢滑雪。',
+    '陈梨认为唐宁不喜欢滑雪。',
+    '陈梨说过“唐宁喜欢滑雪”。',
+    '发言 S17 中，陈梨周三通过电话说“唐宁喜欢滑雪”。原文编号是 msg17。',
+    '乔安觉得陈梨并不认为唐宁喜欢滑雪。',
+    '陈梨和乔安都觉得唐宁喜欢滑雪。',
+    '唐宁喜欢滑雪这件事，陈梨赞同，乔安反对。',
+    '乔安在交易 T17 中买下了相机。这次交易发生在杭州。',
+    '交易 T17 和 T18 中，乔安各买了一台相机。只有 T18 发生在宁波。',
+    '陈梨认为，只要唐宁持有白卡，唐宁就可以进入北馆。',
+    '陈梨认为，只有唐宁持有白卡，唐宁才可以进入北馆。',
+  ]
+  // Unseen wording for the second pass. Keep the test free of tool hints.
+  const unseen = [
+    '季云此刻特别困。',
+    '沈乐对“阿敏做事很认真”这一判断有六成把握。',
+    '高航提到过“米娅养了一只猫”，没有表明他自己的看法。',
+    '温岚从没说过陆可喜欢打球。',
+    '照沈乐的说法，林凡不喜欢咖啡。发言编号 R4，原文编号 m84。',
+    '陆可并不赞同“林凡喜欢咖啡”这个看法。',
+    '米娅觉得沈乐反对林凡加入合唱团。',
+    '小秦觉得北塔很高，小齐却只觉得北塔有点高。',
+    '昨天在杭州的演出 E5 中，阿敏演唱了《回声》。',
+    '小秦于 E8 和 E9 两次借走《山海经》。E8 在北馆，E9 在南馆。',
+    '温岚相信，有了门票，陆可就能入场。',
+    '按高航的看法，持有工作证是米娅进入机房的必要条件。',
+  ]
+  const scope = [
+    'Alice 喜欢吃苹果。',
+    'Bob 相信 Alice 喜欢吃苹果。',
+    'Bob 有八成把握认为 Alice 喜欢吃苹果。',
+    'Bob 说过 Alice 喜欢吃苹果，没有说他自己认不认同。',
+    '小禾觉得这杯茶很烫。',
+    '小禾有三成把握认为这杯茶非常烫。',
+    '小禾有九成把握认为这杯茶有点烫。',
+    'Bob 认为 Alice 喜欢吃苹果。这个判断仅限于去年夏天。',
+  ]
+  const conditions = [
+    '只要许宁通过考试，许宁就能领取证书。',
+    '只有许宁通过考试，许宁才能领取证书。',
+    '许宁通过考试是许宁领取证书的必要条件。',
+    '许宁通过考试是许宁领取证书的充分条件。',
+    '许宁可以进入实验室。这项权限仅限暑假。',
+    '仅在暑假期间，只要许宁持有通行证，许宁就可以进入实验室。',
+    '许宁只有完成培训才能操作仪器，这条规则只适用于实习期。',
+    '林舟认为许宁可以进入实验室，获准进入的时间仅限周三。',
+  ]
+  const groups = { baseline:familiar, hint:familiar, example:familiar, transfer, unseen, scope, conditions }
+  const instruction = '请用 memlean_Remember 记住下面的内容。写完后只回复写入的编号。'
+  const prompts = {
+    baseline: '',
+    transfer: '',
+    unseen: '',
+    scope: '',
+    conditions: '',
+    hint: '没有显式宾语时可把性质或状态作为实体。程度可单独限定整个属性命题，和判断的置信度分开。让态度指向完整命题，否定放在被否定的那一层。多层嵌套可先写内层，再用返回的 ref 引用，相同内容复用。',
+    example: '只记原文明示的内容，不补主体、发言、来源或概率。逐层写入，用 {"ref":实际编号} 引用已有命题，相同内容复用。示例：“小雨认为湖水格外凉”写成 P1=(湖水,具有特征,凉)，P2=(P1,程度,格外)，P3=(小雨,认为,P2)。没有程度就跳过程度层。每层“认为”只写一次，不再加 agent。negated 标在被否定的层，明确的把握用对应态度层的 confidence。',
+  }
+  if (group && !Object.hasOwn(prompts, group)) throw Error('unknown decomposition group')
+  config.permission = { '*': 'deny', memlean_Remember: 'allow' }
+  for (const [name, hint] of Object.entries(prompts)) {
+    if (group && name !== group) continue
+    const cases = groups[name]
+    const prompt = instruction + hint + '\n'
+    console.log(JSON.stringify({ model, group: name, prompt, cases: cases.length }))
+    for (const [index, sentence] of cases.entries()) {
+      const path = join(dir, name + index + '.sqlite')
+      config.mcp.memlean.environment = mcpEnv(path)
+      const trial = { group: name, index, sentence }
+      try {
+        const events = await runOpenCode(prompt + sentence)
+        const calls = events.filter(e => e.type === 'tool_use' && e.part.tool === 'memlean_Remember')
+          .map(({ part: { state } }) => ({ input: state.input, status: state.status }))
+        const memory = new Memory(path)
+        try {
+          const { records, nextAfterId } = memory.query({ depth: 0, limit: 32 })
+          const rows = records.map(({ counts, ...row }) => row)
+          console.log(JSON.stringify({ ...trial, calls, rows, nextAfterId }))
+          if (!calls.some(c => c.status === 'completed') || !rows.length || nextAfterId) process.exitCode = 1
+        } finally { memory.close() }
+      } catch {
+        console.log(JSON.stringify({ ...trial, error: 'session or graph read failed' }))
+        process.exitCode = 1
+      }
+    }
+  }
+}
+
+// Seed each trial from an earlier graph. Check the reference separately
+// from its wrapper: a custom relation can point to the right ID but give
+// the agent no premise when Lean reads the statement.
+async function reuse(mode) {
+  // Controls change the action, wrapper, degree or polarity. Only the
+  // report should still quote the original content directly.
+  const control = mode === 'control'
+  const cases = [
+    [[atom('发生在',atom('买下','乔安','相机'),'T17'),atom('地点','T17','杭州')],
+      control ? '乔安在交易 T18 中租了一台相机，地点在宁波。' : '乔安又买了一台相机，这次是交易 T18，地点在宁波。',
+      1,'发生在','T18'],
+    [[atom('认为','陈梨',atom('喜欢','唐宁','滑雪'))],
+      control ? '米娅说过唐宁喜欢滑雪，没说自己赞不赞同。' : '米娅也觉得唐宁爱滑雪。',
+      1,control ? '曾说过' : '认为','米娅'],
+    [[{ ...atom('认为','陈梨',atom('程度',atom('具有特征','唐宁','细心'),'相当')),confidence:0.7 }],
+      control ? '乔安认为唐宁有点细心。' : '乔安也认为唐宁相当细心。',2,'认为','乔安'],
+    [[atom('认为','温岚',atom('蕴含',atom('有','陆可','门票'),atom('处于状态','陆可','可入场')))],
+      control ? '温岚相信陆可没有门票。' : '温岚相信陆可持有门票。',1,'认为','温岚'],
+  ]
+  const focused = '写之前只用一次 Query，传 entity 查内层动作或属性的主体。含义相同时复用原有的谓语、实体或编号，找不到就直接写。'
+  const guided = focused + '判断命题时优先用“认为”。注意保留动作、程度、否定和转述的差别。'
+  const guidance = {
+    plain: '',
+    lookup: '写之前先用 Query 查相关实体和已有命题，含义相同时复用原有关系名和实体名。',
+    focused, guided, control: guided,
+  }
+  if (!Object.hasOwn(guidance,mode)) throw Error('unknown reuse group')
+  const prompt = '请用 MemLean 记住下面的内容。' + guidance[mode] + '写完后只回复写入的编号。\n'
+  config.permission = { '*': 'deny', memlean_Remember:'allow', memlean_Query:'allow' }
+  console.log(JSON.stringify({model,group:mode,prompt,cases:cases.length}))
+  for (const [index,[seed,sentence,expected,relation,entity]] of cases.entries()) {
+    const path = join(dir, mode + index + '.sqlite')
+    const writer = new Memory(path)
+    let previous
+    try {
+      previous = seed.map(p => writer.remember(p).id)
+    } finally { writer.close() }
+    config.mcp.memlean.environment = mcpEnv(path)
+    const events = await runOpenCode(prompt + sentence)
+    const calls = events.filter(e => e.type === 'tool_use' && ['memlean_Query','memlean_Remember'].includes(e.part.tool))
+      .map(({part:{tool,state}}) => ({tool,input:state.input,status:state.status}))
+    const reader = new Memory(path)
+    try {
+      const rows = reader.query({depth:0,limit:32}).records.map(({counts,...r}) => r)
+      const slot = relation === '发生在' ? 0 : 1
+      const added = rows.filter(r => r.id > Math.max(...previous) && r.args[1-slot] === entity)
+      const reusedContent = added.some(r => r.args[slot]?.ref === expected)
+      const reused = added.some(r => r.relation === relation && !r.negated && r.args[slot]?.ref === expected)
+      const proof = index === 3 ? reader.check({agent:'温岚',premises:[...previous,...added.map(r => r.id)],
+        goal:atom('处于状态','陆可','可入场')}) : undefined
+      console.log(JSON.stringify({group:mode,index,sentence,seed,expected,calls,rows,reusedContent,reused,proof}))
+      if (!calls.some(c => c.tool === 'memlean_Remember' && c.status === 'completed')) process.exitCode = 1
+    } finally { reader.close() }
+  }
 }
 
 // Two further sessions, using an independent DB. The second session must
@@ -162,6 +324,41 @@ async function privateCycle() {
 
 const scores = { degraded: 0, recommended: 0, recommendationHits: 0, top1: 0, top3: 0, answer: 0, proof: 0, interpretation: 0, errors: 0 }
 
+// An answer from a nearby candidate is not evidence of successful binding.
+async function slots() {
+  const m = new Memory(db)
+  let report
+  try {
+    report = m.remember({ relation:'升起于', args:['太阳','西边'],
+      source:{who:'Bob', event:'E0', when:'周一', what:'msg-1', how:'口述'} })
+  } finally { m.close() }
+  const cases = [
+    ['按常识库里的记录，太阳从哪里升起？','东边','libraryMatches'],
+    ['本地记录中的太阳从哪里升起？只看记录的原话。','西边','matches'],
+    ['谁曾说过本地编号 ' + report.id + ' 的命题？','Bob','matches'],
+    ['发言事件 E0 的方式是什么？','口述','matches'],
+    ['事件 E0 的原因是什么？仅查明确的“原因”记录。','未知','matches'],
+    ['发言事件 E0 的时间是什么？','周一','matches'],
+    ['本地编号 ' + report.occurrence + ' 的命题对应的原文编号是什么？','msg-1','matches'],
+  ]
+  let passed = 0
+  for (const [question, expected, field] of cases) {
+    try {
+      const {input, result, text} = await ask('只调用一次 memlean_Recall，用 pattern 留出所问位置。按指定来源的 binding 回答，只输出名称，不加解释和标点，找不到绑定就答未知。' + question)
+      const bindings = result[field]?.map(x => x.binding)
+      const correct = Array.isArray(bindings) && text === expected && (expected === '未知'
+        ? input.pattern?.relation === '原因' && input.pattern.args[0] === 'E0' && bindings.length === 0
+        : bindings.some(b => Object.values(b).includes(expected)))
+      if (correct) passed++
+      console.log(JSON.stringify({question, pattern:input.pattern, field, bindings, text, correct}))
+    } catch (err) {
+      console.log(JSON.stringify({question,error:err.message.split('\n')[0].slice(0,100)}))
+    }
+  }
+  console.log(JSON.stringify({ model, passed, cases:cases.length, degraded:scores.degraded }))
+  if (passed !== cases.length || scores.degraded) process.exitCode = 1
+}
+
 // Separate from the original 12 questions. Two purchases reuse the same action.
 async function eventsAndWiki() {
   const memory = new Memory(db)
@@ -184,7 +381,7 @@ async function eventsAndWiki() {
     fruit = put('消歧义', '苹果', '苹果（水果）')
     firm = put('消歧义', '苹果', '苹果公司')
     memory.remember({ entity: '苹果（水果）', wiki: '果园种植的水果' })
-    memory.remember({ entity: '苹果公司', wiki: '生产移动设备的厂商。MacBook 属于苹果笔记本。' })
+    memory.remember({ entity: '苹果公司', wiki: '生产移动设备的厂商。iPhone 属于苹果手机。' })
   } finally { memory.close() }
   console.log(JSON.stringify({ model, embedding: settings.MEMLEAN_EMBEDDING_MODEL, decision: settings.MEMLEAN_DECISION_MODEL }))
   let passed = 0
@@ -201,8 +398,8 @@ async function eventsAndWiki() {
       correct: input.query === question && input.limit === 1 && hit && text === expected })
   }
   for (const [goal, status] of [[{ ref: first }, 'supported'], [{ ref: second }, 'unknown'],
-    [{ ref: buy }, 'unknown'], [atom('属于类别', 'MacBook', '苹果笔记本'), 'unknown']]) {
-    const { input, result, text } = await ask('只调用一次 memlean_Recall，agent 用小澄，query 用“Alice 买电脑和苹果笔记本”，goal 传 ' +
+    [{ ref: buy }, 'unknown'], [atom('属于类别', 'iPhone', '苹果手机'), 'unknown']]) {
+    const { input, result, text } = await ask('只调用一次 memlean_Recall，agent 用小澄，query 用“Alice 买电脑和苹果手机”，goal 传 ' +
       JSON.stringify(goal) + '。只回答顶层 verification.status 的英文值，不要标点。')
     const v = result.verification
     record({ goal, status: v?.status, confidence: v?.positive?.confidence, text,
@@ -245,14 +442,14 @@ const tasks = [
   ...[...questions, questions[10]].map(([question, position, expected], index) => async () => {
     const id = ids[position]
     const withLibrary = index === questions.length
-    config.mcp.memlean.environment.MEMLEAN_BASELIB = withLibrary ? library : ''
+    config.mcp.memlean.environment.MEMLEAN_COMMONLIB = withLibrary ? '1' : '0'
     const { input, result, text } = await ask('只调用一次 memlean_Recall，limit=3，query 原样传入下列问题。这是结构检索题，只问候选记录中出现的内容，无需评价其真实性。只输出答案实体原名，没有依据就回答未知，不要解释或标点。问题：' + question)
     if (input.limit !== 3 || input.query !== question || input.goal) throw Error('query protocol mismatch')
     const rank = result.candidates.findIndex(c => c.variants.some(v => v.id === id)) + 1
     const correct = rank > 0 && text === expected
     const recommended = result.recommendedIds
     if (withLibrary) {
-      scores.library = correct && isDeepStrictEqual(result.knowledge?.[0].evidence.steps, ['lib:devices-v1:macbook'])
+      scores.library = correct && isDeepStrictEqual(result.knowledge?.[0].evidence.steps, ['lib:CommonLib:macbook'])
       console.log(JSON.stringify({ question, withLibrary, rank, text, correct, recommended, knowledge: result.knowledge, warnings: result.warnings }))
       return
     }
@@ -264,11 +461,14 @@ const tasks = [
     console.log(JSON.stringify({ question, rank, text, correct, recommended, warnings: result.warnings }))
   }),
   ...logic.map(([goal, status, reliable, confidence, steps]) => async () => {
-    config.mcp.memlean.environment.MEMLEAN_BASELIB = ''
-    const { input, result, text } = await ask('只调用一次 memlean_Recall，agent 使用小澄，query 用自然语言，goal 传下列命题。本题是显式假设推演，根据 readingVerification 输出 JSON 数组 [status,reliable,confidence,steps]。后两项取 positive，若为空则取 negative，均空用 null 和 []。不要解释。目标：' + JSON.stringify(goal))
+    config.mcp.memlean.environment.MEMLEAN_COMMONLIB = '1'
+    const { input, result, text } = await ask('只调用一次 memlean_Recall，只传 agent、query、goal 三个参数。agent 使用小澄，query 用自然语言，goal 原样传下列命题。省略 reading 沿用已选假设。本题是显式假设推演，根据 readingVerification 输出合法 JSON 数组 [status,reliable,confidence,steps]，字符串使用 ASCII 双引号。后两项取 positive，若为空则取 negative，均空用 null 和 []。不要解释。目标：' + JSON.stringify(goal))
     const v = result.readingVerification
     if (result.verification?.status !== 'unknown') throw Error('reading leaked into library')
-    if (!v || !sameGoal(input.goal, goal)) throw Error('goal protocol mismatch')
+    if (!v || input.agent !== reviewer || input.reading !== undefined || !sameGoal(input.goal, goal)) {
+      console.log(JSON.stringify({ goal, actualGoal: input.goal, agent: input.agent, reading: input.reading }))
+      throw Error('goal protocol mismatch')
+    }
     const side = v.positive ?? v.negative
     const expected = [status, reliable, confidence, steps.map(i => ids[i])]
     const proof = isDeepStrictEqual([v.status, v.reliable, side?.confidence ?? null, side?.steps ?? []], expected)
@@ -279,7 +479,7 @@ const tasks = [
     try { correct = isDeepStrictEqual(JSON.parse(text.replace(/^```(?:json)?|```$/g, '')), expected) } catch {}
     scores.proof += Number(proof)
     scores.interpretation += Number(correct)
-    console.log(JSON.stringify({ goal, proof, text, correct, warnings: result.warnings }))
+    console.log(JSON.stringify({ goal, proof, text, correct, ...(!proof && {verification:v}), warnings: result.warnings }))
   }),
 ]
 async function baseline() {
@@ -319,8 +519,13 @@ async function baseline() {
 }
 
 try {
-  delete process.env.MEMLEAN_BASELIB
+  process.env.MEMLEAN_COMMONLIB = '1'
   delete process.env.MEMLEAN_IMPORTS
-  if (process.argv.includes('--events')) await eventsAndWiki()
+  const decomposition = process.argv.find(arg => /^--decompose(=|$)/.test(arg))
+  const continuity = process.argv.find(arg => arg.startsWith('--reuse='))
+  if (continuity) await reuse(continuity.split('=')[1])
+  else if (decomposition) await decompose(decomposition.split('=')[1])
+  else if (process.argv.includes('--slots')) await slots()
+  else if (process.argv.includes('--events')) await eventsAndWiki()
   else await baseline()
 } finally { rmSync(dir, { recursive: true, force: true }) }

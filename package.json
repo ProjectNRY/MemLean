@@ -17,7 +17,8 @@
     "package": "node scripts/package.mjs",
     "mcp": "node --env-file=.env dist/mcp.js",
     "demo": "node examples/iterate.mjs",
-    "test": "node --test tests/baselib.test.mjs tests/belief.test.mjs tests/storage.test.mjs tests/lifecycle.test.mjs && node --test --test-name-pattern=ordered tests/mcp.test.mjs",
+    "test": "node --test tests/baselib.test.mjs tests/belief.test.mjs tests/inference.test.mjs tests/storage.test.mjs tests/lifecycle.test.mjs && node --test --test-name-pattern=ordered tests/mcp.test.mjs",
+    "test:inference": "node --test tests/inference.test.mjs",
     "test:deepseek": "node tests/deepseek.mjs",
     "test:mcp": "node --env-file=.env --test tests/mcp.test.mjs"
   },

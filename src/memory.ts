@@ -3,45 +3,48 @@ import { basename, delimiter, dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { apply, bind, check, entity, implies, quantify, readOpinion, relation, definition, type Pattern,
+import { apply, bind, check, entity, quantify, readOpinion, relation, definition, validate, type Pattern,
   type Prior, type Proposition } from './index.js'
 import { activeIds, authorize, encounter, grant, ledger, manage } from './lifecycle.js'
-import { provenance, recordSource, source } from './provenance.js'
+import { provenance, recordSource, source, wikiText } from './provenance.js'
 import { Beliefs, evaluate, key, mapEvidence, type Entry } from './beliefs.js'
 import { choose } from './models.js'
 import { cognize, review, reviewer, saved, savedBelief } from './cognize.js'
 import { isAssociation, isAttitude } from './associations.js'
-import { Graph, digest, initialize, type Term } from './storage.js'
-import { importModule, privateModule, writeModule } from './private.js'
+import { Graph, initialize, relationFilter, type Term } from './storage.js'
+import { builtInBase, builtInCommon, importModule, localProgram, programName, writeModule, type LocalProgram } from './private.js'
 import { Catalog, describe } from './catalog.js'
-import { entityHints, retrieve } from './retrieval.js'
+import { entityHints, findRelations, retrieve } from './retrieval.js'
 
 export type { Group } from './catalog.js'
 
 const name = z.string().min(1).max(128).regex(/^[^\p{Cc}]+$/u)
 const fields = {
   relation: name,
-  confidence: z.number().min(0).max(1).optional(),
+  confidence: z.number().min(0).max(1).optional().describe('本层作为前提的概率，省略取 1。显式 0 保留，不按语气猜数值'),
   negated: z.boolean().optional(),
 }
-const symbol = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/)
-const axiom = z.strictObject({ ...fields, args: z.tuple([name, name]) })
-const baseLib = z.strictObject({
-  name: symbol,
-  axioms: z.array(axiom.extend({ id: symbol, when: axiom.optional() })).max(128),
-})
 const recordId = z.union([z.int().positive(), z.string().regex(/^lib:[a-zA-Z0-9_-]{1,64}:[a-zA-Z0-9_-]{1,64}$/)])
 const reference = z.strictObject({ ref: recordId })
 const pair = <T extends z.ZodType>(t: T) => z.array(t).length(2).transform(a => [a[0], a[1]] as [z.output<T>, z.output<T>])
-const quoted = z.strictObject({ ...fields, args: pair(z.union([name, reference])) })
+type Ref = z.infer<typeof reference>
+type TermInput = string | Ref | Inline
+type Inline = z.infer<z.ZodObject<typeof fields>> & { args: [TermInput, TermInput] }
+// Only the outer statement accepts agent, when or source. A quotation is
+// always another triple, including when it occurs in subject position.
+const quoted: z.ZodType<Inline> = z.lazy(() => literal)
 const literal = z.strictObject({
-  ...fields, args: pair(z.union([name, quoted, reference])),
+  ...fields, args: pair(z.union([name, reference, quoted])),
 })
 const target = z.union([reference, literal])
-const statement = literal.extend({ source: source.optional(), when: target.optional(), agent: reviewer.optional() })
+const statement = literal.extend({
+  source: source.optional().describe('仅在有明确发言人和发言事件时填写'),
+  when: target.optional(),
+  agent: reviewer.optional().describe('简写会额外加一层“认为”。单纯记内容、已有显式态度时省略'),
+})
 const article = z.strictObject({
   entity: name,
-  wiki: z.string().max(16384).refine(s => !!s.trim() && s.isWellFormed() && !s.includes('\0')).nullable(),
+  wiki: wikiText.nullable(),
 })
 // MCP requires an object schema. Each write must still match exactly one form.
 export const remember = z.strictObject({ ...statement.shape, ...article.shape }).partial()
@@ -50,20 +53,23 @@ export const remember = z.strictObject({ ...statement.shape, ...article.shape })
     : v.entity !== undefined && v.wiki !== undefined && Object.keys(v).length === 2,
   '请提供 relation 和 args，或单独提供 entity 和 wiki')
 const endpoint = z.union([name, reference])
-const variable = z.strictObject({ var: name })
+const variable = z.strictObject({ var: name.describe('要查的位置，如 Who、What、Where。变量名只用作返回值的键') })
 const pattern = z.strictObject({
   relation: name, negated: z.boolean().optional(), args: pair(z.union([endpoint, variable])),
 })
 type QueryPattern = z.infer<typeof pattern>
 export const verify = z.strictObject({
-  premises: z.array(z.union([recordId, savedBelief])).max(128),
+  premises: z.array(z.union([recordId, savedBelief])),
   goal: target.optional(), pattern: pattern.optional(), quantifier: z.enum(['forall','exists']).optional(),
   domain: z.array(endpoint).min(1).optional(), agent: reviewer.optional(), belief: z.boolean().optional(),
 })
 export const recall = z.strictObject({
-  goal: target.optional(), query: z.string().trim().min(1).max(400),
+  query: z.string().trim().min(1).max(400),
+  pattern: pattern.optional().describe('填空用 pattern。变量写成 {"var":"Who"}。只问填空时省略 goal'),
+  goal: target.optional().describe('核验一条完整命题或 ref。不能包含变量'),
+  relations: z.boolean().optional().describe('只查关系名、别名和用法。仅搭配 query 和 limit'),
   limit: z.int().min(1).max(8).optional(), hops: z.int().min(1).max(2).optional(),
-  agent: reviewer.optional(), pattern: pattern.optional(),
+  agent: reviewer.optional().describe('仅在需要某个主体的私人信念或假设时填写'),
   reading: z.array(z.int().positive()).max(4096).optional(),
 })
 export const query = z.strictObject({
@@ -74,7 +80,6 @@ export const query = z.strictObject({
 })
 
 type Input = z.infer<typeof statement>
-type Ref = z.infer<typeof reference>
 type Finding = NonNullable<ReturnType<typeof encounter>>
 
 export class Memory {
@@ -83,7 +88,10 @@ export class Memory {
   private catalog = new Catalog()
   private dataVersion?: number
   private readonly contexts = new Map<string | undefined, Beliefs>()
-  private readonly libraries = new Map<string, { value: Proposition; prior?: Prior; owner?: string }>()
+  private readonly libraries = new Map<string, { value: Proposition; prior?: Prior; owner: string; shared: boolean }>()
+  private readonly programs = new Map<string, LocalProgram>()
+  private common?: ReturnType<typeof importModule>['catalog']
+  private readonly privateCatalogs = new Map<string, NonNullable<ReturnType<typeof importModule>['catalog']>>()
 
   constructor(path = process.env.MEMLEAN_DB || fileURLToPath(new URL('../data/memory.sqlite', import.meta.url))) {
     mkdirSync(dirname(path), { recursive: true })
@@ -91,37 +99,23 @@ export class Memory {
     try {
       initialize(this.db)
       this.graph = new Graph(this.db)
-      if (process.env.MEMLEAN_BASELIB?.endsWith('.lean')) {
-        const path = process.env.MEMLEAN_BASELIB
-        if (!/^Public_[a-zA-Z0-9_]+\.lean$/.test(basename(path))) throw Error('公共模块须命名为 Public_*.lean')
-        for (const { id, value, prior } of importModule(path)) {
+      const register = ({owner, entries, catalog}: ReturnType<typeof importModule>, shared: boolean) => {
+        if (shared) this.common = catalog
+        else if (catalog) this.privateCatalogs.set(owner, catalog)
+        for (const { id, value, prior } of entries) {
           recordId.parse(id)
-          if (this.libraries.has(id)) throw Error('重复公理编号 ' + id)
-          this.libraries.set(id, { value, prior })
-        }
-      } else if (process.env.MEMLEAN_BASELIB) {
-        const lib = baseLib.parse(JSON.parse(readFileSync(process.env.MEMLEAN_BASELIB, 'utf8')))
-        for (const input of lib.axioms) {
-          const id = 'lib:' + lib.name + ':' + input.id
-          if (this.libraries.has(id)) throw Error('重复公理编号 ' + id)
-          const atom = this.resolve(input)
-          const value = input.when ? implies(this.resolve(input.when), this.resolve({ ...input, confidence: undefined }), input.confidence) : atom
-          check([], value)
-          this.libraries.set(id, { value })
+          if (this.libraries.has(id)) throw Error('重复的库编号 ' + id)
+          this.libraries.set(id, { value, prior, owner, shared })
         }
       }
+      if (process.env.MEMLEAN_COMMONLIB !== '0') register(builtInCommon(), true)
       for (const file of process.env.MEMLEAN_IMPORTS?.split(delimiter).filter(Boolean) ?? []) {
+        if (!/^Private_[0-9a-f]{24}(?:_[0-9a-f]{16}(?:_export)?)?\.lean$/.test(basename(file)))
+          throw Error('私人模块缺少主体标识')
         const origin = this.db.prepare('SELECT token FROM library_origin').get()!.token
-        if (readFileSync(file, 'utf8').startsWith('-- MemLean origin ' + origin + '\n')) {
+        if (readFileSync(file, 'utf8').startsWith('-- MemLean origin ' + origin + '\n'))
           throw Error('禁止把本库导出的私人快照作为自己的独立前提')
-        }
-        for (const { id, value, prior } of importModule(file)) {
-          recordId.parse(id)
-          const owner = id.split(':')[1]
-          if (!/^Private_[0-9a-f]{24}$/.test(owner)) throw Error('私人模块缺少主体标识')
-          if (this.libraries.has(id)) throw Error('重复的库编号 ' + id)
-          this.libraries.set(id, { value, prior, owner })
-        }
+        register(importModule(file), false)
       }
     } catch (err) {
       this.db.close()
@@ -139,17 +133,16 @@ export class Memory {
 
   private sync() {
     const version = Number(this.db.prepare('PRAGMA data_version').get()!.data_version)
-    if (version !== this.dataVersion) this.invalidate()
+    if (version !== this.dataVersion) {
+      this.invalidate()
+      this.programs.clear()
+    }
     this.dataVersion = version
-  }
-
-  private accessible(owner?: string, agent?: string) {
-    return !owner || (!!agent && owner === 'Private_' + digest(agent).slice(0, 24))
   }
 
   private lib(id: string, agent?: string) {
     const entry = this.libraries.get(id)
-    if (!entry || !this.accessible(entry.owner, agent)) throw Error('库未加载或主体不匹配 ' + id)
+    if (!entry || (!entry.shared && entry.owner !== agent)) throw Error('库未加载或主体不匹配 ' + id)
     return entry
   }
 
@@ -164,9 +157,18 @@ export class Memory {
     const q = pattern.parse(input)
     const vars = new Set(q.args.flatMap(v => typeof v === 'object' && 'var' in v ? [v.var] : []))
     if (vars.size !== 1) throw Error('查询需要一个变量名，可在两端重复使用')
+    // Check known endpoints before the SQL filter. An impossible query is
+    // different from a well-formed query with no witnesses.
+    const d = definition(q.relation)
+    const [left, right] = q.args
+    const sort = (v: QueryPattern['args'][number]) =>
+      typeof v === 'string' ? 'Entity' : 'ref' in v ? 'Proposition' : undefined
+    const l = sort(left), r = sort(right)
+    const shared = !l && !r && d.subject !== 'Either' ? d.subject : undefined
+    const predicate = validate(q.relation, l ?? d.subject, r ?? shared ?? d.object)
     const term = (v: QueryPattern['args'][number]) =>
       typeof v === 'string' ? entity(v) : 'ref' in v ? this.resolve(v, agent) : null
-    const wire: Pattern = { relation:q.relation, negated:!!q.negated, args:[term(q.args[0]), term(q.args[1])] }
+    const wire: Pattern = { relation:predicate, negated:!!q.negated, args:[term(left), term(right)] }
     return { name: [...vars][0], wire }
   }
 
@@ -187,31 +189,42 @@ export class Memory {
   private librariesFor(agent?: string) {
     const beliefs = new Beliefs()
     for (const [id, entry] of this.libraries) {
-      if (this.accessible(entry.owner, agent)) beliefs.add(id, entry.value, entry.prior)
+      if (entry.shared || entry.owner === agent) beliefs.add(id, entry.value, entry.prior)
     }
     return beliefs
+  }
+
+  private program(agent: string) {
+    const cached = this.programs.get(agent)
+    if (cached) return cached.inputs
+    const rows = activeIds(this.graph, agent).map(id => {
+      const entry = this.read(id, agent)
+      if (!entry) throw Error('失效的私人前提 #' + id)
+      return entry
+    })
+    if (!rows.length) return []
+    const program = localProgram(this.graph, agent, rows)
+    this.programs.set(agent, program)
+    return program.inputs
   }
 
   private context(agent?: string) {
     const cached = this.contexts.get(agent)
     if (cached) return cached
-    const beliefs = this.librariesFor(agent)
-    const current = agent ? beliefs.withActive(activeIds(this.graph, agent).map(id => {
-      const entry = this.read(id, agent)
-      if (!entry) throw Error('失效的私人前提 #' + id)
-      return entry
-    })) : beliefs
+    const base = this.librariesFor(agent)
+    const current = agent ? base.withActive(this.program(agent)) : base
     if (!agent || current.localIds().size) this.contexts.set(agent, current)
     return current
   }
 
   private findings(agent: string, beliefs: Beliefs, touched: Iterable<number>, warnings: string[]) {
     if (beliefs.empty) return []
-    const contents = new Set<number>()
+    const contents = new Map<number, string>()
     for (const id of touched) {
       const p = this.graph.row(id)
-      contents.add(id)
-      if (p.left === agent && typeof p.right === 'number' && isAttitude(p.relation)) contents.add(p.right)
+      contents.set(id, p.relation)
+      if (p.left === agent && typeof p.right === 'number' && isAttitude(p.relation) && !contents.has(p.right))
+        contents.set(p.right, this.graph.row(p.right).relation)
     }
     const found: Finding[] = []
     for (const id of this.graph.opinions(agent, contents)) {
@@ -254,7 +267,7 @@ export class Memory {
         if (!current) throw Error('信念不存在或依据已变，请重新审查')
         for (const id of current.sources) rows.set(id, snapshot.entry(id))
       } else if (typeof ref === 'string') {
-        rows.set(ref, { id: ref, ...this.lib(ref, scope) })
+        rows.set(ref, {id:ref, ...this.lib(ref, scope)})
       } else if (scope) {
         const row = this.read(ref, scope)
         if (row) rows.set(ref, row)
@@ -263,30 +276,30 @@ export class Memory {
         rows.set(ref, { id: ref, value })
       }
     }
-    if (rows.size > 128) throw Error('展开后前提超过 128 条')
     if (pattern || quantifier || domain) {
       if (goal || !pattern || !quantifier || !domain) throw Error('量化查询使用 pattern、quantifier 和 domain，省略 goal')
       const { name, wire } = this.template(pattern, scope)
       const values = [...rows.values()]
-      const result = quantify(values.map(v => v.value), values.map(v => v.prior), wire, quantifier,
+      const { instances, ...summary } = quantify(values.map(v => v.value), values.map(v => v.prior), wire, quantifier,
         domain.map(t => typeof t === 'string' ? entity(t) : this.resolve(t, scope)))
-      return { status: result.status, quantifier, instances: result.instances.map((v, i) =>
+      return { ...summary, quantifier, instances: instances.map((v, i) =>
         ({ binding: { [name]: domain[i] }, ...mapEvidence(values, v) })) }
     }
     if (!goal) throw Error('缺少目标命题')
     const target = this.resolve(goal, scope)
     if (belief || scope) return evaluate([...rows.values()], target)
     const ids = [...rows.keys()]
-    const result = check([...rows.values()].map(r => r.value), target)
+    const { positive, negative, duplicates, association, ...summary } = check([...rows.values()].map(r => r.value), target)
     const map = (indices: readonly number[] | null) => indices?.map(i => ids[i]) ?? null
     return {
-      status: result.status, positive: map(result.positive), negative: map(result.negative),
-      ...(result.duplicates && { duplicates: map(result.duplicates) }),
-      ...(result.association && { association: map(result.association) }),
+      ...summary, positive: map(positive), negative: map(negative),
+      ...(duplicates && { duplicates: map(duplicates) }),
+      ...(association && { association: map(association) }),
     }
   }
 
-  remember(input: Input): ReturnType<Graph['put']> & Partial<ReturnType<typeof recordSource>> & { findings?:Finding[] }
+  remember(input: Input): ReturnType<Graph['put']> & Partial<ReturnType<typeof recordSource>> &
+    { findings?:Finding[]; normalizedRelations?: { from: string; to: string }[] }
   remember(input: z.infer<typeof article>): ReturnType<Graph['setWiki']>
   remember(input: z.infer<typeof remember>): ReturnType<Graph['put']> | ReturnType<Graph['setWiki']>
   remember(input: z.infer<typeof remember>) {
@@ -298,15 +311,21 @@ export class Memory {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       this.sync()
+      const renamed = new Map<string, string>()
+      const standard = (name: string) => {
+        const { id } = definition(name)
+        if (id !== name) renamed.set(name, id)
+        return id
+      }
       // Insert directly from IDs, without walking or serializing a referenced subtree.
       const put = (v: Input | Ref): number => {
         if ('ref' in v) return typeof v.ref === 'number'
           ? this.graph.row(v.ref).id : this.graph.intern(this.lib(v.ref, parsed.agent).value)
         const [l, r] = v.args.map(t => typeof t === 'string' ? t : put(t))
-        return this.graph.put(l, v.relation, r, v.negated, v.confidence).id
+        return this.graph.put(l, standard(v.relation), r, v.negated, v.confidence).id
       }
       let [l, r]: Term[] = parsed.args.map(t => typeof t === 'string' ? t : put(t))
-      let predicate = parsed.relation, sign = parsed.negated, c = parsed.confidence
+      let predicate = standard(parsed.relation), sign = parsed.negated, c = parsed.confidence ?? 1
       if (parsed.when) {
         const left = put(parsed.when)
         r = this.graph.put(l, predicate, r, sign).id
@@ -316,11 +335,13 @@ export class Memory {
       }
       if (parsed.agent) {
         const rule = !sign && ['implies','requires'].includes(definition(predicate).meaning)
+        // A rule carries its conditional probability. Otherwise c belongs
+        // to the outer opinion, with the quoted content at unit weight.
         r = this.graph.put(l, predicate, r, sign, rule ? c : 1).id
         l = parsed.agent
         predicate = '认为'
         sign = false
-        c = rule ? 1 : c
+        if (rule) c = 1
       }
       const result = this.graph.put(l, predicate, r, sign, c)
       let findings: Finding[] = []
@@ -332,7 +353,8 @@ export class Memory {
       }
       const origin = parsed.source && recordSource(this.graph, result.id, parsed.source)
       this.db.exec('COMMIT')
-      return { ...result, ...origin, ...(findings.length && { findings }) }
+      return { ...result, ...origin, ...(findings.length && { findings }),
+        ...(renamed.size && { normalizedRelations: Array.from(renamed, ([from, to]) => ({ from, to })) }) }
     } catch (error) {
       this.db.exec('ROLLBACK')
       this.invalidate()
@@ -342,6 +364,7 @@ export class Memory {
 
   query({ id, library, entity, relation, references, agent, pattern, depth = 6, afterId = 0, limit = 12 }: z.infer<typeof query>) {
     this.sync()
+    if (relation !== undefined) relation = definition(relation).id
     const template = pattern && this.template(pattern, agent)
     const match = (p: Proposition) => {
       if (!template) return {}
@@ -355,28 +378,42 @@ export class Memory {
       const rows: { ref: object; value: Proposition }[] = []
       for (const item of beliefs.entries()) {
         if (id !== undefined && id !== item.id) continue
-        const ref = typeof item.id === 'number' ? { id:item.id, via:item.id, kind:'input' } :
-          { id:item.id, ...(item.prior && {bounds:item.prior.map(Number)}) }
+        const ref = typeof item.id === 'number' ? { id:item.id, via:item.id, kind:'input', owner:agent } :
+          { id:item.id, owner:this.lib(item.id, agent).owner, ...(item.prior && {bounds:item.prior.map(Number)}) }
         rows.push({ ref, value:item.value })
       }
       if (agent && id === undefined) {
         for (const proof of saved(this.graph, beliefs, agent)) {
-          rows.push({ref:{ kind:'proof', reviewer:agent, key:proof.key, evidence:proof.sources }, value:proof.goal})
+          const path = proof.verification.positive!
+          rows.push({
+            ref:{ kind:'proof', owner:agent, reviewer:agent, key:proof.key, evidence:proof.sources, bounds:path.bounds },
+            value:path.confidence === null ? proof.goal : { ...proof.goal, confidence:path.confidence },
+          })
         }
       }
       const matches = rows.flatMap(({ ref, value }) => {
         if (relation && value.relation.id !== relation) return []
+        if (template && value.relation.id !== template.wire.relation) return []
         if (entity && !value.args.some(a => a.kind === 'Entity' && a.id === entity)) return []
         const binding = match(value)
         return binding ? [{ ...ref, ...describe(value), ...binding }] : []
       })
       const end = afterId + limit
-      return { records: matches.slice(afterId, end), nextAfterId: matches.length > end ? end : null }
+      const imported = library && !afterId && agent && this.privateCatalogs.get(agent)
+      return { records: matches.slice(afterId, end), nextAfterId: matches.length > end ? end : null,
+        ...(library && !afterId && { base:builtInBase().catalog }),
+        ...(library && this.common && !afterId && { common:structuredClone(this.common) }),
+        ...(imported && { imported:structuredClone(imported) }) }
     }
     const conditions = ['id > ?']
     const values: (number | string)[] = [afterId]
     if (id !== undefined) { conditions.push('id = ?'); values.push(id) }
-    if (relation !== undefined) { conditions.push('relation_id = ?'); values.push(relation) }
+    const byRelation = (name: string) => {
+      const { sql, names } = relationFilter(name)
+      conditions.push('relation_id ' + sql)
+      values.push(...names)
+    }
+    if (relation !== undefined) byRelation(relation)
     const either = (slot:'prop'|'entity', ref:number) => {
       conditions.push(`id IN (SELECT id FROM propositions WHERE subject_${slot}=? AND id>?
         UNION ALL SELECT id FROM propositions WHERE object_${slot}=? AND id>?)`)
@@ -385,8 +422,9 @@ export class Memory {
     if (references !== undefined) either('prop', references)
     if (entity !== undefined) either('entity', Number(this.db.prepare('SELECT id FROM entities WHERE name=?').get(entity)?.id ?? 0))
     if (template) {
-      conditions.push('relation_id = ? AND negated = ?')
-      values.push(template.wire.relation, Number(template.wire.negated))
+      byRelation(template.wire.relation)
+      conditions.push('negated = ?')
+      values.push(Number(template.wire.negated))
       for (const [i,t] of pattern!.args.entries()) {
         const side = i ? 'object' : 'subject'
         if (typeof t === 'string') {
@@ -429,22 +467,29 @@ export class Memory {
       }
       const { reviewer } = input
       const graph = new Graph(this.db)
+      // Only a deliberate rebuild can recover a missing local program from
+      // its original SQL opinions. Normal reviews use compiled prior values.
+      const existing = new Map((input.exportLibrary ? [] : this.program(reviewer)).map(e => [e.id, e]))
       const { beliefs, ordinary, changes, blocked, duplicates } = manage(graph, reviewer,
-        this.librariesFor(reviewer), id => this.read(id, reviewer), input.include ?? [], !!input.resolve, input.repair)
+        this.librariesFor(reviewer), id => existing.get(id) ?? this.read(id, reviewer),
+        input.include ?? [], !!input.resolve, input.repair)
       if (duplicates.some(d => d.removed)) this.invalidate()
       const groups = [...this.catalog.refresh(this.graph).groups.values()].filter(g => !isAssociation(g))
       const changed = changes.some(r => r.state === 'active' || r.state === 'spilled')
       const result = review(graph, groups, input, beliefs, describe, ordinary, changed)
       const publish = input.exportLibrary || input.exportInputs || input.adopt?.length || changed ||
         result.proofChanges.length || result.adopted
-      const library = publish && writeModule(privateModule(graph, beliefs, reviewer, input.exportInputs))
+      const published = publish ? writeModule(graph, beliefs, reviewer, input.exportInputs, this.programs.get(reviewer)) : undefined
       const state = [...ledger(graph, reviewer).values()]
       this.db.exec('COMMIT')
-      if (changed) this.contexts.delete(reviewer)
+      if (published) {
+        this.contexts.delete(reviewer)
+        this.programs.set(reviewer, published.program)
+      }
       return { ...result, changes, blocked, duplicates, active: beliefs.localIds().size,
         pending: state.filter(r => r.state !== 'active' || r.reason)
           .map(({ opinion, grants, state, reason }) => ({ opinion, grants, state, reason })),
-        ...(library && { library }) }
+        ...(published && { library:published.library }) }
     } catch (error) {
       this.db.exec('ROLLBACK')
       this.invalidate()
@@ -452,9 +497,24 @@ export class Memory {
     }
   }
 
-  async recall({ query, limit = 5, hops = 2, agent: scope, reading, goal, pattern }: z.infer<typeof recall>) {
+  recall(input: z.infer<typeof recall> & { relations: true }): ReturnType<typeof findRelations>
+  recall(input: z.infer<typeof recall> & { relations?: false }): ReturnType<Memory['recallMemory']>
+  recall(input: z.infer<typeof recall>): ReturnType<typeof findRelations> | ReturnType<Memory['recallMemory']>
+  async recall(input: z.infer<typeof recall>) {
+    if (input.relations) {
+      if (Object.keys(input).some(k => !['query','limit','relations'].includes(k)))
+        throw TypeError('查关系只需要 query、relations 和可选的 limit')
+      return findRelations(this.db, input.query, input.limit ?? 3, this.common?.relations)
+    }
+    return this.recallMemory(input)
+  }
+
+  protected async recallMemory({ query, limit = 5, hops = 2, agent: scope, reading, goal, pattern }: z.infer<typeof recall>) {
     this.sync()
     const matched = pattern && this.query({ pattern, agent:scope, limit, depth:0 })
+    // A quoted SQL row can differ from the owner's signed premises.
+    // Keep bindings and pagination independent for the two sources.
+    const priorMatches = pattern && this.query({ pattern, agent:scope, limit, library:true })
     const input = reading ?? (scope ? this.selected(scope) : undefined)
     if (reading && !scope) throw Error('reading 需要 agent')
     const catalog = this.catalog.refresh(this.graph)
@@ -481,13 +541,13 @@ export class Memory {
       AND opinion=? AND state='active' AND issuer IS NOT NULL ORDER BY time,rowid`)
     for (const via of evidenceIds) {
       if (typeof via === 'string') {
-        evidence.push({ via })
+        evidence.push({ via, owner:this.lib(via, scope).owner })
         continue
       }
       const content = this.graph.row(via).right
       const issuers = scope ? grants.all(scope, via).map(({issuer, priority, time}) => ({issuer, priority, time})) : []
       const duplicateOf = beliefs.duplicateInputs.get(via)
-      evidence.push({ via, content, issuers, ...(duplicateOf !== undefined && { duplicateOf }),
+      evidence.push({ via, content, issuers, owner:scope, program:scope && programName(this.graph, scope), ...(duplicateOf !== undefined && { duplicateOf }),
         sources: provenance(this.graph, typeof content === 'number' ? [via, content] : [via]) })
     }
     const matches = (goal: Proposition) => {
@@ -497,7 +557,7 @@ export class Memory {
     }
     const personal = scope ? saved(this.graph, beliefs, scope, undefined, matches, limit)
       .map(b => ({ key: b.key, goal: describe(b.goal), verification: b.verification })) : []
-    const imported = [...this.libraries].filter(([, e]) => e.owner && this.accessible(e.owner, scope))
+    const imported = [...this.libraries].filter(([, e]) => !e.shared && e.owner === scope)
       .map(([id]) => beliefs.entry(id)).filter(b => matches(b.value))
       .slice(0, limit).map(b => ({ id: b.id, goal: describe(b.value), verification: beliefs.verify(b.value) }))
     const knowledge = beliefs.expand(query)
@@ -535,7 +595,11 @@ export class Memory {
       const p = this.graph.row(Number(id))
       return matches(value) ? [{ via: id, content: p.right, confidence: p.confidence }] : []
     }).slice(0, limit)
-    const result = { candidates, ...(matched && { matches: matched.records, nextAfterId: matched.nextAfterId }), ...(scope && { agent: scope, readings }), ...(verification && { verification, sources }), ...(evidence.length && { evidence }), ...(readingVerification && { readingVerification }), ...(path && { path }),
+    const result = { candidates,
+      ...(matched && { matches: matched.records, nextAfterId: matched.nextAfterId }),
+      ...(priorMatches && { libraryMatches: priorMatches.records, nextLibraryAfterId: priorMatches.nextAfterId }),
+      ...(scope && { agent: scope, readings }), ...(verification && { verification, sources }),
+      ...(evidence.length && { evidence }), ...(readingVerification && { readingVerification }), ...(path && { path }),
       ...(senses.size && { senses: [...senses.values()].slice(0,32) }),
       ...(hints.length && { entityHints: hints.slice(0, limit).map(({ entity, excerpt }) => ({ entity, excerpt })) }),
       ...(personal.length && { personal }), ...(imported.length && { imported }),

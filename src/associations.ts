@@ -22,7 +22,7 @@ export function isAssociation(group: Group) {
 
 function assertions(g: Group): Assertion[] {
   return g.variants.map(({ id, confidence, negated }) => {
-    const p = confidence === undefined ? g.atom : { ...g.atom, confidence }
+    const p = { ...g.atom, confidence }
     return { id, value: negated ? not(p) : p }
   })
 }

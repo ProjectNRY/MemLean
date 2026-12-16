@@ -66,11 +66,29 @@ export function ledger(graph: Graph, reviewer: string) {
   return rows
 }
 
-function enqueue(graph: Graph, reviewer: string, entry: Entry, reason: string | null) {
+function enqueue(graph: Graph, reviewer: string, entry: Entry, reason: string | null, state: Row['state'] = 'pending') {
   graph.db.prepare(`INSERT INTO endorsements(reviewer,opinion,state,topic,reason)
-    SELECT ?,?,'pending',?,? WHERE NOT EXISTS (
+    SELECT ?,?,?,?,? WHERE NOT EXISTS (
       SELECT 1 FROM endorsements WHERE reviewer=? AND opinion=?)`)
-    .run(reviewer, entry.id, topic(entry.value), reason, reviewer, entry.id)
+    .run(reviewer, entry.id, state, topic(entry.value), reason, reviewer, entry.id)
+}
+
+// proofs keeps one current certificate per goal. Keep the same disposition
+// as an ordinary proved opinion even when another certificate replaces it.
+export function recordProofOpinion(graph: Graph, reviewer: string, opinion: number, goal: Proposition) {
+  enqueue(graph, reviewer, {id:opinion, value:goal}, 'proved', 'superseded')
+}
+
+// An opinion materialized by adopt is an output of the proof. Its SQL ID
+// remains usable for quotation and replay, never as an input to that proof.
+function proofOpinion(graph: Graph, reviewer: string, opinion: number) {
+  return graph.db.prepare(`SELECT 1 FROM proofs WHERE reviewer=? AND opinion=?
+    UNION ALL SELECT 1 FROM endorsements WHERE reviewer=? AND opinion=? AND reason='proved'
+    LIMIT 1`).get(reviewer, opinion, reviewer, opinion) !== undefined
+}
+
+function inRepair(row: Row) {
+  return row.state === 'spilled' || row.reason === 'awaiting_resolution'
 }
 
 // Only compare the touched opinion with the selected library. In particular,
@@ -86,7 +104,7 @@ function inspect(beliefs: Beliefs, candidate: Entry) {
   }
   if (duplicate) return { reason:'duplicate', via:[duplicate.via] }
   if (connective(value)) return
-  const verdict = beliefs.verify(value)
+  const verdict = beliefs.verify(value, { checkEstimate:true })
   if (verdict.status === 'incomplete') return
   if (verdict.negative) {
     const trial = beliefs.fork([candidate]).verify(value)
@@ -127,7 +145,7 @@ function checkClosure(beliefs: Beliefs, value: Proposition) {
     }
     if (!beliefs.targets.has(key(goal))) continue
     for (const estimate of beliefs.estimates(goal)) {
-      const via = beliefs.verify(estimate.value, true)
+      const via = beliefs.verify(estimate.value, { omitDirect:true, checkEstimate:true })
       if (via.status === 'incomplete') throw Error('无法完整核验条件概率')
       if (via.reliable && via.estimateConflict) problems.push({ goal, estimate:estimate.id, verification:via })
     }
@@ -146,14 +164,22 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
     }
     return entries.get(id)!
   }
-  const requests = new Set(include)
-  for (const opinion of requests) enqueue(graph, reviewer, entry(opinion), null)
+  const requests = new Set<number>()
+  const replays = new Set<number>()
+  for (const opinion of new Set(include)) {
+    const candidate = entry(opinion)
+    if (proofOpinion(graph, reviewer, opinion)) replays.add(opinion)
+    else {
+      requests.add(opinion)
+      enqueue(graph, reviewer, candidate, null)
+    }
+  }
   const rows = ledger(graph, reviewer)
   const active = new Set([...rows.values()].filter(r => r.state === 'active').map(r => r.opinion))
   const context = (omit = new Set<number>()) =>
     base.withActive([...active].filter(id => !omit.has(id)).map(entry))
   const changes: { opinion: number; state: Row['state']; reason: string | null }[] = []
-  const blocked: { opinion: number; reason: string; conflicts?: ReturnType<typeof checkClosure> }[] = []
+  const blocked: { opinion: number; reason: string; via?: number[]; conflicts?: ReturnType<typeof checkClosure> }[] = []
   const ordinary: { opinion: number; goal: Proposition }[] = []
   const duplicates: { opinion:number; via:Entry['id']; removed:boolean }[] = []
   const transition = (row: Row, state: Row['state'], reason: string | null = null,
@@ -214,12 +240,25 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
     requests.delete(opinion)
   }
 
+  // A proposed input cannot implicitly decide another unresolved repair.
+  // Ask Lean for a conflict involving this input. Unrelated proposals and
+  // previously existing conflicts do not depend on it.
+  const disputed = [...rows.values()].filter(inRepair)
+  function affectedRepairs(proposed: Beliefs, row: Row) {
+    const via = []
+    for (const held of disputed) {
+      if (!inRepair(held) || (inRepair(row) && row.topic === held.topic)) continue
+      const clash = inspect(proposed, entry(held.opinion))
+      if (clash && clash.reason !== 'duplicate' && clash.via.includes(row.opinion)) via.push(held.opinion)
+    }
+    return via
+  }
+
   // A later include can select one alternative without host metadata.
   // Automatic arbitration requires comparable grants for the entire group.
   if (!repair && (resolve || requests.size)) {
     const groups = new Map<string, Row[]>()
-    for (const row of rows.values()) {
-      if (row.state !== 'spilled' && row.reason !== 'awaiting_resolution') continue
+    for (const row of disputed) {
       const k = row.topic
       const group = groups.get(k) ?? []
       group.push(row)
@@ -238,9 +277,15 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
       }
       const candidate = entry(winner.opinion)
       const now = context()
-      const problems = checkClosure(now.withActive([candidate]), candidate.value)
+      const proposed = now.withActive([candidate])
+      const problems = checkClosure(proposed, candidate.value)
       if (problems.length || inspect(now, candidate)) {
         blocked.push({ opinion:winner.opinion, reason:'still_conflicting', conflicts:problems })
+        continue
+      }
+      const via = affectedRepairs(proposed, winner)
+      if (via.length) {
+        blocked.push({ opinion:winner.opinion, reason:'repair_pending', via })
         continue
       }
       transition(winner, 'active')
@@ -248,17 +293,23 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
         if (other === winner) continue
         const extra = entry(other.opinion)
         const fresh = context()
-        if (inspect(fresh, extra) || checkClosure(fresh.withActive([extra]), extra.value).length)
+        const added = fresh.withActive([extra])
+        if (inspect(fresh, extra) || checkClosure(added, extra.value).length)
           transition(other, 'superseded', resolve ? 'authority_or_time' : 'reviewer_choice')
+        else if (affectedRepairs(added, other).length) transition(other, 'pending', 'repair_pending', topic(extra.value))
         else transition(other, 'active')
       }
     }
   }
 
-  for (const row of rows.values()) if (row.state === 'pending' && row.reason === 'duplicate') requests.add(row.opinion)
+  const resolved = disputed.some(row => !inRepair(row))
+  for (const row of rows.values()) {
+    if (row.state !== 'pending' || replays.has(row.opinion)) continue
+    if (row.reason === 'duplicate' || (resolved && row.reason === 'repair_pending')) requests.add(row.opinion)
+  }
   for (const opinion of requests) {
     const row = rows.get(opinion)
-    if (!row || row.state === 'active' || row.state === 'superseded') continue
+    if (!row || row.state !== 'pending' || row.reason === 'awaiting_resolution') continue
     const candidate = entry(opinion)
     const { value } = candidate
     const now = context()
@@ -269,9 +320,16 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
       duplicates.push({ opinion, via:issue.via[0], removed })
       continue
     }
-    // A stale cleanup hint must never nominate a new premise.
+    // Recheck waiting inputs after a decision, but never activate them
+    // just because their previous blocker disappeared.
     if (!include.includes(opinion)) {
-      transition(row, 'pending', issue?.reason ?? null)
+      let reason = issue?.reason ?? null
+      if (!reason && row.reason === 'repair_pending') {
+        const proposed = now.withActive([candidate])
+        if (affectedRepairs(proposed, row).length) continue
+        if (checkClosure(proposed, value).length) reason = 'inference_conflict'
+      }
+      transition(row, 'pending', reason)
       continue
     }
     const proposed = now.withActive([candidate])
@@ -287,10 +345,32 @@ export function manage(graph: Graph, reviewer: string, base: Beliefs, read: Read
     const via = now.verify(value)
     if (via.status === 'incomplete') throw Error('校验预算不足，未变更私人库')
     if (!connective(value) && via.status === 'supported' && via.reliable) {
-      const { confidence: _, ...goal } = value
+      const goal = { ...value, confidence:1 }
       ordinary.push({ opinion, goal })
       transition(row, 'superseded', 'proved')
-    } else transition(row, 'active')
+    } else {
+      const affected = affectedRepairs(proposed, row)
+      if (affected.length) {
+        blocked.push({ opinion, reason:'repair_pending', via:affected })
+        transition(row, 'pending', 'repair_pending')
+      } else transition(row, 'active')
+    }
   }
-  return { beliefs:context(), ordinary, changes, blocked, duplicates }
+
+  // This must run after same-call repair and resolution. The SQL proof
+  // reason is still from the previous round until review() replays it.
+  const beliefs = context()
+  for (const opinion of replays) {
+    const candidate = entry(opinion)
+    const via = beliefs.verify(candidate.value, { checkEstimate:true })
+    if (via.status === 'incomplete') throw Error('校验预算不足，未变更私人库')
+    if (via.reliable && via.positive && !via.estimateConflict) continue
+    const issue = inspect(beliefs, candidate)
+    if (issue?.reason === 'duplicate') continue
+    // Simulate the old premise only to explain a conflict with a correction.
+    const conflicts = checkClosure(beliefs.withActive([candidate]), candidate.value)
+    const reason = issue?.reason ?? (conflicts.length ? 'inference_conflict' : 'lost_support')
+    blocked.push({ opinion, reason, conflicts })
+  }
+  return { beliefs, ordinary, changes, blocked, duplicates }
 }

@@ -12,26 +12,53 @@ export type Proposition = {
   readonly relation: Relation
   readonly args: Pair
   readonly negated: boolean
-  readonly confidence?: number
+  readonly confidence: number
 }
 
 type Slot = 'Entity' | 'Proposition' | 'Either'
-type Definition = { subject: Slot; object: Slot; meaning: string }
+type Definition = { id: string; aliases: readonly string[]; subject: Slot; object: Slot; objectCategory?: string; meaning: string; gloss: string }
 const definitions = new Map<string, Readonly<Definition>>()
+let entries: readonly Readonly<Definition>[] | undefined
 
-/** The signature and meaning come from the same Lean declaration. */
-export function definition(id: string) {
-  const cached = definitions.get(id)
-  if (cached) return cached
-  const d = Object.freeze(invoke<Definition>(encode({ definition: identifier(id) })))
-  definitions.set(id, d)
+function cacheDefinition(d: Definition) {
+  const known = definitions.get(d.id)
+  if (known) return known
+  Object.freeze(d.aliases)
+  definitions.set(d.id, Object.freeze(d))
+  for (const alias of d.aliases) definitions.set(alias, d)
   return d
+}
+
+/** Discovery and validation use the same names and aliases from Lean. */
+export function vocabulary() {
+  return entries ??= Object.freeze(invoke<Definition[]>(encode({ vocabulary: true })).map(cacheDefinition))
+}
+
+export type LibraryData = {
+  owner: string
+  entities?: string[]
+  relations?: string[]
+  entries: { key: string; value: Proposition; prior?: Prior }[]
+}
+
+export function baseLibrary() {
+  return invoke<LibraryData>(encode({ base: true }))
+}
+
+/** Read the same CommonLib that was compiled with this native bridge. */
+export function commonLibrary() {
+  return invoke<LibraryData>(encode({ common: true }))
+}
+
+export function definition(id: string) {
+  return definitions.get(id) ?? cacheDefinition(invoke<Definition>(encode({ definition: identifier(id) })))
 }
 
 export function validate(id: string, left: Slot, right: Slot) {
   const d = definition(id)
   if ((d.subject !== 'Either' && d.subject !== left) || (d.object !== 'Either' && d.object !== right))
     throw TypeError(id + ' 需要 (' + d.subject + ', ' + d.object + ')')
+  return d.id
 }
 
 function identifier(id: string): string {
@@ -44,18 +71,19 @@ export function entity(id: string): Entity {
 }
 
 export function relation(id: string): Relation {
-  return Object.freeze({ kind: 'Relation', id: identifier(id) })
+  return Object.freeze({ kind: 'Relation', id: definition(id).id })
 }
 
-export function apply(predicate: Relation, args: Pair, confidence?: number, negated = false): Proposition {
+export function apply(predicate: Relation, args: Pair, confidence = 1, negated = false): Proposition {
   if (predicate.kind !== 'Relation' || args.length !== 2 ||
       args.some(a => a.kind !== 'Entity' && a.kind !== 'Apply')) throw TypeError('需要主谓宾三元组')
-  if (confidence !== undefined && (!Number.isFinite(confidence) || confidence < 0 || confidence > 1))
+  if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1)
     throw new RangeError('Confidence must be between 0 and 1')
-  validate(predicate.id, args[0].kind === 'Entity' ? 'Entity' : 'Proposition',
+  const name = validate(predicate.id, args[0].kind === 'Entity' ? 'Entity' : 'Proposition',
     args[1].kind === 'Entity' ? 'Entity' : 'Proposition')
-  const atom = { kind: 'Apply' as const, relation: predicate, args: Object.freeze([args[0], args[1]] as const), negated }
-  return Object.freeze(confidence === undefined ? atom : { ...atom, confidence })
+  const atom = { kind: 'Apply' as const, relation: name === predicate.id ? predicate : relation(name),
+    args: Object.freeze([args[0], args[1]] as const), negated, confidence }
+  return Object.freeze(atom)
 }
 
 export function canonical(p: Proposition): Proposition {
@@ -91,9 +119,11 @@ export function bind(pattern: Pattern, record: Proposition): Argument | null {
 
 export function quantify(premises: Proposition[], priors: (Prior | undefined)[], pattern: Pattern,
   quantifier: 'forall' | 'exists', domain: Argument[]) {
-  type Batch = { status: Answer['status']; instances: Assessment[] }
+  type Summary = SearchStatus & { reliable?: false }
+  type Batch = Summary & { instances: Assessment[] }
   const instances: Assessment[] = []
   const batchStatuses: Answer['status'][] = []
+  let cutoff: Summary | undefined
 
   // The wire budget counts expanded subtrees, so split by actual encoded
   // size. Never drop an item, split the premises, or retry a failed proof.
@@ -108,19 +138,27 @@ export function quantify(premises: Proposition[], priors: (Prior | undefined)[],
       visit(terms.slice(mid))
       return
     }
-    const batch = invoke<Batch>(input)
+    const { instances: batchInstances, ...batch } = invoke<Batch>(input)
+    if (batch.status === 'incomplete') cutoff = batch
     batchStatuses.push(batch.status)
-    instances.push(...batch.instances)
+    instances.push(...batchInstances)
   }
 
   visit(domain)
   const status = batchStatuses.length === 1 ? batchStatuses[0]
     : invoke<Answer['status']>(encode({ quantifier, batchStatuses }))
-  return { status, instances }
+  return { ...cutoff, status, instances }
 }
 
-export interface Answer {
-  readonly status: 'supported' | 'refuted' | 'conflict' | 'unknown'
+interface SearchStatus {
+  readonly status: 'supported' | 'refuted' | 'conflict' | 'unknown' | 'incomplete'
+  readonly reason?: 'inference_limit'
+  readonly maxInferenceSteps?: number
+}
+
+export interface Answer extends SearchStatus {
+  readonly inferenceSteps?: { positive: number | null; negative: number | null }
+  readonly reliable?: false
   /** Redundant estimates of the same probability, never additional votes. */
   readonly duplicates?: readonly number[]
   /** Zero-based premise indices for the goal, or null if no proof was found. */
@@ -169,6 +207,8 @@ export function check(premises: readonly Proposition[], goal: Proposition): Answ
 export interface EvidencePath {
   /** First the source, then the rules in order. Zero-based premise indices. */
   steps: number[]
+  /** Longest chain of rule applications. Input premises have depth zero. */
+  inferenceSteps: number
   supplemental: number[]
   bounds: [number, number]
   confidence: number | null
@@ -176,8 +216,7 @@ export interface EvidencePath {
   zero: boolean
 }
 
-export interface Assessment {
-  status: Answer['status']
+export interface Assessment extends SearchStatus {
   duplicates?: number[]
   reliable: boolean
   estimateConflict?: true
@@ -191,8 +230,8 @@ export type Prior = readonly [string, string]
 
 /** Evaluate signed atoms and ground implications. Preserve quoted scores. */
 export function assess(premises: readonly Proposition[], goal: Proposition,
-  priors?: readonly (Prior | undefined)[]): Assessment {
-  return invoke<Assessment>(encode({ premises, goal, belief: true, priors }))
+  priors?: readonly (Prior | undefined)[], checkEstimate = false): Assessment {
+  return invoke<Assessment>(encode({ premises, goal, belief: true, priors, checkEstimate }))
 }
 
 /** Read one attributed attitude using the BaseLib definition. */
@@ -223,9 +262,9 @@ export function compareInputs(compare: Proposition, others: Proposition[], prior
 
 // The database has matched the predicate and both endpoints by ID.
 // No need to expand a possibly large quoted subtree to compare its annotations.
-export function oppositeScores(relation: string, score: number | undefined, others: (number | undefined)[]) {
+export function oppositeScores(relation: string, score: number, others: number[]) {
   if (!others.length) return []
-  return invoke<Opposite[]>(encode({ oppositeScores:relation, score:score ?? null, others }))
+  return invoke<Opposite[]>(encode({ oppositeScores:relation, score, others }))
 }
 
 function invoke<T>(input: string): T {

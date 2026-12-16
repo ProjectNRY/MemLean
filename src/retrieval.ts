@@ -4,7 +4,7 @@ import { windowSize } from './cognize.js'
 import { associations, isAssociation, type Pair } from './associations.js'
 import { embed, embedQuery, vectorNamespace } from './models.js'
 import { grams, type Group } from './catalog.js'
-import type { Argument } from './index.js'
+import { definition, vocabulary, type Argument } from './index.js'
 
 function dot(a: Float32Array, b: Float32Array) {
   return a.reduce((sum, value, i) => sum + value * b[i], 0)
@@ -41,6 +41,47 @@ async function vectors(db: DatabaseSync, docs: { key: string; text: string }[], 
   }
   await flush()
   return result
+}
+
+// Search predicates independently of any particular fact. Only names, the
+// BaseLib glossary and the explicit query go to the embedding service.
+export async function findRelations(db: DatabaseSync, query: string, limit: number, shared: string[] = []) {
+  const entries = new Set(vocabulary())
+  for (const name of shared) entries.add(definition(name))
+  for (const row of db.prepare('SELECT id FROM relations ORDER BY id').iterate())
+    entries.add(definition(String(row.id)))
+
+  const target = grams(query)
+  const docs = Array.from(entries, d => {
+    const labels = [d.id, ...d.aliases]
+    const text = [...labels, d.gloss].join(' ').trim()
+    const exact = d.id === query ? 'name' : d.aliases.includes(query) ? 'alias' : undefined
+    const words = grams(text)
+    const lexical = [...target].filter(t => words.has(t)).length / Math.sqrt(words.size * target.size || 1)
+    return { d, text, key: JSON.stringify(['relation-v1', text]), exact, lexical }
+  })
+  // Always keep an exact hit, including when the model is offline.
+  let warning: string | undefined
+  let scores: number[] | undefined
+  if (!(limit === 1 && docs.some(doc => doc.exact))) {
+    if (!process.env.MEMLEAN_EMBEDDING_URL) warning = 'lexical_only'
+    else try {
+      const [q] = await embedQuery(query)
+      const index = await vectors(db, docs, q.length)
+      scores = docs.map(doc => dot(q, index.get(doc.key)!))
+    } catch { warning = 'embedding_unavailable' }
+  }
+  const relations = docs.map((doc, i) => ({ ...doc, score: scores?.[i] ?? doc.lexical }))
+    .filter(doc => doc.exact || doc.score > 0)
+    .sort((a, b) => Number(!!b.exact) - Number(!!a.exact) || b.score - a.score || b.lexical - a.lexical)
+    .slice(0, limit)
+    .map(({ d, exact }) => ({
+      relation: d.id, source: d.meaning !== 'opaqueRelation' ? 'BaseLib' : shared.includes(d.id) ? 'CommonLib' : 'local',
+      args: [d.subject, d.object], aliases: d.aliases,
+      ...(d.objectCategory && { objectCategory:d.objectCategory }),
+      ...(d.gloss && { usage: d.gloss }), match: exact ?? (scores ? 'embedding' : 'lexical'),
+    }))
+  return { relations, ...(warning && { warnings: [warning] }) }
 }
 
 function pairs(groups: Group[], singles: Map<string, Float32Array>, reviewed: ReturnType<typeof associations>) {

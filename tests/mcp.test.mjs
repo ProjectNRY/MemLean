@@ -1,3 +1,4 @@
+import { knowledge } from './knowledge.mjs'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -26,7 +27,7 @@ async function connect(db) {
   const client = new Client({ name: 'memlean-test', version: '1' })
   await client.connect(new StdioClientTransport({
     command: process.execPath, args: ['--env-file=.env', 'dist/mcp.js'],
-    env: { MEMLEAN_DB: db },
+    env: { MEMLEAN_KNOWLEDGE_DIR: knowledge, MEMLEAN_DB: db },
   }))
   return client
 }
@@ -85,7 +86,7 @@ test('stdio Remember and Recall across sessions with real model services', async
   assert.equal(conflict.kind, 'opposite')
   assert.deepEqual(await call('Check', {
     premises: [second.id, opposite.id], goal: { ref: second.id },
-  }), { status: 'conflict', positive: [second.id], negative: [opposite.id] })
+  }), { status: 'conflict', positive: [second.id], negative: [opposite.id], inferenceSteps:{positive:0,negative:0} })
   await client.close()
   client = await connect(db)
 
@@ -99,7 +100,7 @@ test('stdio Remember and Recall across sessions with real model services', async
   assert.ok(fruit.candidates.some(c => c.variants[0].id === translated.id))
   assert.ok(fruit.candidates.every(c => c.verification.status === 'unknown'))
   const nested = (await recall('谁质疑了 AgentA？')).candidates.find(c => c.variants[0].id === challenge.id)
-  assert.deepEqual(nested.args[1], { relation: '认为', args: ['AgentA', quoted] })
+  assert.deepEqual(nested.args[1], { relation: '认为', args: ['AgentA', quoted], confidence: 1 })
   for (const [query, expected] of [
     ['苹果开发了哪些产品？', [dev.id]],
     ['苹果公司发布了什么？', [release.id]],

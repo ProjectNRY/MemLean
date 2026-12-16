@@ -1,8 +1,8 @@
-import MemLean.Core
+import MemLean.Core.Types
 
 namespace MemLean.Probability
 
-/-- An unreported probability ranges over the whole unit interval. -/
+/-- Bounds on a derivation, e.g. when the complementary rule is absent. -/
 structure Bounds where
   lo : Confidence
   hi : Confidence
@@ -48,6 +48,12 @@ def total (p yes no : Confidence) : Confidence :=
       have bound : x * yes.val + (1 - x) * no.val ≤ x + (1 - x) :=
         Rat.le_trans (Rat.add_le_add_right.mpr a) (Rat.add_le_add_left.mpr b)
       rwa [Rat.add_comm x, Rat.sub_add_cancel] at bound⟩
+
+/-- A unit-weight premise selects the positive branch of total probability,
+    independently of any evidence available for the other branch. -/
+theorem total_one (yes no : Confidence) : total Confidence.one yes no = yes := by
+  apply Subtype.ext
+  simp [total, Confidence.one, Rat.sub_self, Rat.add_zero]
 
 -- For fixed conditional probabilities the result is affine in p; for fixed p
 -- it is nondecreasing in both conditionals. Evaluate the two endpoints.

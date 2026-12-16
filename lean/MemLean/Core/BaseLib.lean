@@ -1,9 +1,14 @@
 import MemLean.Core.BaseLib.Query
 import MemLean.Core.BaseLib.Association
-import MemLean.Belief
-
+import MemLean.Core.BaseLib.Library
 
 namespace MemLean.Core.BaseLib
+
+/-- The foundational vocabulary is available without selecting common beliefs. -/
+def library : Library where
+  owner := ⟨"BaseLib"⟩
+  declaredEntities := [Event.category, Original.category]
+  declaredRelations := vocabulary.map fun row => ⟨row.name⟩
 
 /-- One directed membership can expand a category query. It is neither an
     equality nor a rule for substituting one product for another. Knowledge
@@ -18,10 +23,9 @@ def membership? (goal : Proposition) (result : Belief.Result) : Option (Entity �
 /-- A proposed opinion cannot narrow an interval without an independent
     premise. Reject estimates outside the established bounds. -/
 def estimateConflict (p : Proposition) (result : Belief.Result) : Bool :=
-  match p.score, result.positive with
-  | some c, some path =>
-    decide (c.val < path.bounds.lo.val ∨ path.bounds.hi.val < c.val)
-  | _, _ => false
+  match result.positive with
+  | some path => decide (p.score.val < path.bounds.lo.val ∨ path.bounds.hi.val < p.score.val)
+  | none => false
 
 /-- Direct incompatibilities between two signed estimates or two conditional
     probabilities for the same rule. Reachable counterproofs need Belief.assess. -/
@@ -31,11 +35,20 @@ def compareInputs (p q : Proposition) : Belief.Comparison := Id.run do
   let a := logical p
   let b := logical q
   if logical p.flip == b || logical q.flip == a || Belief.conflicts p q then return .conflict
-  if a == b then
-    if let some x := p.score then
-      if let some y := q.score then
-        if x != y then return .conflict
+  if a == b && p.score != q.score then return .conflict
   return .compatible
+
+/-- An imported proof may constrain an estimate to an interval. The unit
+    score on its target must never substitute for the evidence of that proof. -/
+def comparePrior (p q : Proposition) (b : Probability.Bounds) : Belief.Comparison := Id.run do
+  if b.value?.isSome then return compareInputs p (q.withScore b.lo)
+  let inside := fun x : Rat => decide (b.lo.val ≤ x ∧ x ≤ b.hi.val)
+  if logical p == logical q then
+    return if inside p.score.val then .compatible else .conflict
+  if let some kind := Belief.compareOpposite p q then
+    if kind == .opposite then return kind
+    return if inside (1 - p.score.val) then .compatible else .probabilityConflict
+  return compareInputs p q
 
 def incompatible (p q : Proposition) : Bool :=
   (compareInputs p q).incompatible

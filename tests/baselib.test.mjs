@@ -1,11 +1,94 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Memory } from '../dist/memory.js'
-import { and, apply, assess, bind, check, definition, entity, equivalent, implies, not, or, readOpinion, relation } from '../dist/index.js'
+import { and, apply, assess, bind, check, definition, entity, equivalent, implies, not, or, readOpinion, relation, vocabulary } from '../dist/index.js'
 
 const pair = (r,a,b) => apply(relation(r),[a,b])
 const fact = x => pair('持有',entity('Alice'),entity(x))
 const a = fact('白卡'), b = fact('通行证'), c = fact('钥匙')
+
+test('unit-weight claims stay distinct from the public judgments about them', async t => {
+  const m = new Memory(':memory:')
+  t.after(() => m.close())
+  const agent = '常识'
+  const cases = [
+    ['等于', '1+1', '2', 'two', 'supported'],
+    ['等于', '1+1', '3', 'three', 'refuted'],
+    ['升起于', '太阳', '东边', 'east', 'supported'],
+    ['升起于', '太阳', '西边', 'west', 'refuted'],
+    ['喜欢吃', 'Alice', '苹果（水果）', null, 'unknown'],
+  ]
+  const { common, records } = m.query({library:true})
+  assert.equal(common.module, 'CommonLib')
+  assert.equal(common.owner, agent)
+  assert.equal(common.propositions, 7)
+  assert.equal(records.length, common.propositions)
+  assert.equal(common.entities.length, 12)
+  assert.equal(common.entities.includes('Alice'), false)
+  assert.deepEqual(common.relations, [...vocabulary().map(d=>d.id), '等于', '升起于'])
+  const usage = await m.recall({relations:true,query:'升起于',limit:1})
+  assert.equal(usage.relations[0].source,'CommonLib')
+  const premises = records.map(r => r.id)
+  for (const [relation, left, right, name, status] of cases) {
+    const p = { relation, args:[left, right] }
+    const { id } = m.remember({ ...p, source:{who:'Bob',event:'E-' + right,what:'msg-' + right} })
+    const goal = {ref:id}
+    const local = m.check({premises:[id], goal, belief:true})
+    assert.equal(local.status, 'supported')
+    assert.equal(local.positive.confidence, 1)
+    assert.equal(m.check({agent:'Bob',premises:[],goal}).status, 'unknown')
+    assert.equal(m.check({agent:'Bob',premises,goal}).status, status)
+    assert.equal(m.check({premises,goal,belief:true}).status, status)
+    const result = await m.recall({agent,query:left,goal})
+    assert.deepEqual(result.verification, m.check({agent,premises,goal}))
+    assert.equal(result.verification.status, status)
+    assert.deepEqual(result.sources.records, [{ id, confidence:1 }])
+    assert.deepEqual(result.sources.reports[0].what, ['msg-' + right])
+    assert.equal(result.sources.reports[0].speechConfidence, 1)
+    if (name) {
+      const path = status === 'supported' ? result.verification.positive : result.verification.negative
+      assert.equal(path.confidence, 1)
+      assert.deepEqual(path.steps, ['lib:CommonLib:' + name])
+      const original = m.query({id:path.steps[0]}).records[0]
+      assert.equal(original.owner, agent)
+      assert.equal(original.relation, p.relation)
+      assert.deepEqual(original.args, p.args)
+      assert.equal(!!original.negated, status === 'refuted')
+      assert.equal(result.evidence[0].owner, agent)
+    }
+    assert.equal(m.query({id}).records[0].confidence, 1)
+  }
+})
+
+test('the Lean vocabulary supplies canonical names, signatures and searchable aliases', async t => {
+  const m = new Memory(':memory:')
+  t.after(() => m.close())
+  assert.equal(vocabulary().length,22)
+  assert.equal(vocabulary().flatMap(d=>d.aliases).length,55)
+  for (const d of vocabulary()) {
+    assert.ok(d.aliases.length && d.gloss)
+    for (const name of [d.id, ...d.aliases]) assert.deepEqual(definition(name), d)
+  }
+  const args = ['甲', { relation: '处于状态', args: ['乙', '困'] }]
+  const saved = m.remember({ relation: '相信', args, confidence: 0.6 })
+  assert.deepEqual(saved.normalizedRelations, [{from:'处于状态',to:'状态'},{from:'相信',to:'认为'}])
+  assert.equal(m.remember({ relation: '觉得', args, confidence: 0.6 }).id, saved.id)
+  const [row] = m.query({relation:'觉得'}).records
+  assert.equal(row.relation, '认为')
+  assert.equal(row.args[1].relation, '状态')
+  assert.equal(m.check({agent:'甲',premises:[saved.id],goal:args[1]}).positive.confidence, 0.6)
+  assert.throws(() => m.remember({relation:'相信', args:['甲','乙']}), /Proposition/)
+  assert.notEqual(m.remember({relation:'说过', args}).id, saved.id)
+  assert.equal(assess([pair('说过',entity('甲'),a)],pair('相信',entity('甲'),a)).status,'unknown')
+  assert.equal(assess([pair('推出',a,b),a],b).status,'supported')
+  assert.equal(assess([pair('是其必要条件',a,b),a],b).status,'unknown')
+  const byAlias = await m.recall({query:'同意', relations:true, limit:1})
+  assert.equal(byAlias.relations[0].relation,'赞同')
+  assert.equal(byAlias.relations[0].source,'BaseLib')
+  assert.equal(byAlias.relations[0].match,'alias')
+  assert.deepEqual(byAlias.relations[0].args,['Entity','Proposition'])
+  await assert.rejects(m.recall({query:'甲',relations:true,goal:args[1]}),/查关系/)
+})
 
 test('a triple always has two endpoints, BaseLib defines sorts together with meaning', () => {
   assert.throws(() => apply(relation('任意'), []))
@@ -25,6 +108,11 @@ test('a triple always has two endpoints, BaseLib defines sorts together with mea
 
 test('logical triples support conversions, directed conditions and explicit conflict', () => {
   const prerequisite = pair('前提于',a,b)
+  assert.equal(prerequisite.relation.id,'前提')
+  assert.equal(definition('充分条件').id,'蕴含')
+  assert.deepEqual(pair('必要条件',a,b),prerequisite)
+  assert.equal(definition('适用于').id,'限定')
+  for (const name of ['喜欢','反感']) assert.equal(definition(name).meaning,'opaqueRelation')
   const excluded = pair('互斥',b,a)
   const contains = pair('包含',a,b)
   assert.equal(check([prerequisite],pair('成立需要',b,a)).status,'supported')
@@ -44,6 +132,42 @@ test('logical triples support conversions, directed conditions and explicit conf
   assert.equal(check([a,implies(and(a,b),c)],c).status,'unknown')
   assert.equal(assess([a,b,implies(and(a,b),c)],c).positive.confidence,null)
   assert.equal(check([a,pair('曾说过',entity('小林'),contains)],b).status,'unknown')
+})
+
+test('a domain predicate can have explicit rules without becoming a connective', () => {
+  const alice = entity('Alice'), fruit = entity('苹果（水果）')
+  const likes = pair('喜欢',alice,fruit), dislikes = pair('厌恶',alice,fruit)
+  const agrees = apply(relation('赞同'),[entity('Bob'),likes],0.8)
+  assert.equal(definition('厌恶').meaning,'opaqueRelation')
+  assert.equal(definition('赞同').meaning,'agrees')
+  assert.equal(assess([agrees],likes).status,'unknown')
+  assert.equal(readOpinion('Bob',agrees).confidence,0.8)
+  assert.equal(readOpinion('Alice',agrees),null)
+  assert.equal(check([likes],dislikes).status,'unknown')
+  assert.equal(check([not(likes)],dislikes).status,'unknown')
+  const exclusive = pair('互斥',likes,dislikes)
+  assert.equal(check([likes,exclusive],dislikes).status,'refuted')
+  assert.equal(check([not(likes),exclusive],dislikes).status,'unknown')
+})
+
+test('a condition can limit a rule without putting that rule in force everywhere', () => {
+  const scope = entity('试运行期间')
+  const forward = pair('蕴含',a,b)
+  const reverse = pair('前提',a,b)
+  const limited = pair('限定',forward,scope)
+  assert.equal(check([a,forward],b).status,'supported')
+  assert.equal(check([b,forward],a).status,'unknown')
+  assert.equal(check([b,reverse],a).status,'supported')
+  assert.equal(check([a,reverse],b).status,'unknown')
+  assert.equal(check([a,limited],b).status,'unknown')
+  assert.equal(check([limited],forward).status,'unknown')
+  assert.equal(check([limited],pair('限定',forward,entity('正式运行期间'))).status,'unknown')
+  // Applying the same condition to each side is explicit and local.
+  const left = pair('限定',a,scope), right = pair('限定',b,scope)
+  const local = implies(left,right)
+  assert.equal(check([left,local],right).status,'supported')
+  assert.equal(check([left,local],b).status,'unknown')
+  assert.equal(check([a,local],right).status,'unknown')
 })
 
 test('variable binding keeps name, sense and requested value separate', async t => {
@@ -68,6 +192,46 @@ test('variable binding keeps name, sense and requested value separate', async t 
   assert.throws(()=>m.remember({relation:'持有',args:['Alice',x]}))
 })
 
+test('a direction witnesses sunrise without making short verb spellings logical aliases', t => {
+  const m = new Memory(':memory:')
+  t.after(() => m.close())
+  const pattern = {relation:'升起于', args:['太阳',{var:'方向'}]}
+  const east = 'lib:CommonLib:east', west = 'lib:CommonLib:west'
+  const premises = [east,west]
+  assert.deepEqual(m.query({library:true,pattern}).records.map(r=>r.binding), [{方向:'东边'}])
+  const exists = m.check({premises,pattern,quantifier:'exists',domain:['东边','西边']})
+  assert.equal(exists.status,'supported')
+  assert.deepEqual(exists.instances[0].positive.steps,[east])
+  assert.deepEqual(exists.instances[1].negative.steps,[west])
+  const noWitness = m.check({premises:[west],pattern,quantifier:'exists',domain:['东边','西边']})
+  assert.equal(noWitness.status,'unknown')
+  const goal = {relation:'升起',args:['太阳','东边']}
+  assert.equal(m.check({premises,goal,belief:true}).status,'unknown')
+})
+
+test('named holes preserve speech, context, signed library bindings and missing reasons', async t => {
+  const m = new Memory(':memory:')
+  t.after(() => m.close())
+  const report = m.remember({relation:'升起于', args:['太阳','西边'],
+    source:{who:'Bob',event:'E0',when:'周一',what:'msg-1',how:'口述'}})
+  const pattern = {relation:'升起于',args:['太阳',{var:'Where'}]}
+  const from = await m.recall({query:'太阳从哪里升起',pattern,goal:{ref:report.id}})
+  assert.deepEqual(from.matches.map(x=>x.binding), [{Where:'西边'}])
+  assert.deepEqual(from.libraryMatches.map(x=>[x.binding,x.owner,x.id]), [[{Where:'东边'},'常识','lib:CommonLib:east']])
+  assert.deepEqual(from.verification.negative.steps, ['lib:CommonLib:west'])
+  const find = (relation,...args) => m.query({pattern:{relation,args}}).records.map(r=>r.binding)
+  assert.deepEqual(find('曾说过',{var:'Who'},{ref:report.id}), [{Who:'Bob'}])
+  assert.throws(()=>find('曾说过',{ref:report.id},{var:'Who'}), /Entity, Proposition/)
+  assert.throws(()=>find('曾说过',{var:'x'},{var:'x'}), /Entity, Proposition/)
+  assert.equal(find('曾说过','Bob',{var:'What'})[0].What.relation,'升起于')
+  assert.deepEqual(find('时间','E0',{var:'When'}), [{When:'周一'}])
+  assert.deepEqual(find('方式','E0',{var:'How'}), [{How:'口述'}])
+  assert.deepEqual(find('原文',{ref:report.occurrence},{var:'What'}), [{What:'msg-1'}])
+  assert.deepEqual(find('原因','E0',{var:'Why'}), [])
+  assert.throws(()=>m.remember(pattern))
+  assert.deepEqual(m.query({entity:'Where'}).entityInfo, null)
+})
+
 test('bounded quantifiers preserve unknowns, explicit witnesses and counterexamples', t => {
   const m = new Memory(':memory:')
   t.after(()=>m.close())
@@ -87,12 +251,6 @@ test('bounded quantifiers preserve unknowns, explicit witnesses and counterexamp
 })
 
 test('public Lean entries separate directed senses from category evidence', async t => {
-  const prev = process.env.MEMLEAN_BASELIB
-  process.env.MEMLEAN_BASELIB = 'knowledge/Public_Devices.lean'
-  t.after(() => {
-    if (prev === undefined) delete process.env.MEMLEAN_BASELIB
-    else process.env.MEMLEAN_BASELIB = prev
-  })
   const m = new Memory(':memory:')
   t.after(()=>m.close())
   const out = await m.recall({query:'苹果笔记本', goal:{relation:'属于类别',args:['苹果','苹果笔记本']}})
