@@ -5,12 +5,13 @@ import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import { adjective, apply, bind, bindRelation, check, entity, quantify, readOpinion, relation, definition, type Pattern, type RelationPattern, type Argument,
   type Prior, type Proposition } from './index.js'
-import { activeIds, authorize, encounter, grant, ledger, manage } from './lifecycle.js'
+import { activeIds, authorize, describeGrant, encounter, grant, ledger, manage } from './lifecycle.js'
 import { attachOriginal, provenance, recordSource, source, wikiText } from './provenance.js'
 import { Relations, information } from './relations.js'
-import { Beliefs, evaluate, key, mapEvidence, type Entry } from './beliefs.js'
+import { Beliefs, evaluate, key, mapEvidence, sharedEvidence, type Entry } from './beliefs.js'
 import { choose } from './models.js'
-import { cognize, review, reviewer, saved, savedBelief } from './cognize.js'
+import { nestClauses, syntaxHints, type SyntaxHint } from './syntax.js'
+import { cognize, review, reviewer, savedBelief } from './cognize.js'
 import { isAssociation, isAttitude } from './associations.js'
 import { Graph, initialize, relationFilter, type Term } from './storage.js'
 import { builtInBase, builtInCommon, importModule, localProgram, programName, writeModule, type LocalProgram } from './private.js'
@@ -49,7 +50,7 @@ const direct = z.strictObject({
 })
 const original = z.strictObject({name, wiki:wikiText})
 const statement = literal.extend({
-  source: source.optional().describe('仅在有明确发言人和发言事件时填写'),
+  source: source.optional().describe('仅有明确发言事件时给内容 P 填写。自动生成“谁曾说过 P”，同一次发言勿重复包裹'),
   original: original.optional().describe('已知原文实体名和逐字正文，直接关联根命题'),
   when: target.optional().describe('仅作条件命题的简写 A 蕴含 本句。日期或时段请写 (完整命题,限定,时点)'),
   agent: reviewer.optional().describe('简写会额外加一层“认为”。单纯记内容、已有显式态度时省略'),
@@ -96,7 +97,7 @@ const predictionFields = z.strictObject({
   object: draftTerm.optional().describe('完整宾语。形容词判断改填 adjective'),
   relation: name.optional().describe('已选谓语。省略时推荐适合两端的已有关系'),
   adjective: direct.shape.adjective.optional(), degree:direct.shape.degree,
-  text: z.string().trim().min(1).max(512).optional().describe('可选原句，仅帮助模型选关系，不解析或保存'),
+  text: z.string().trim().min(1).max(512).optional().describe('原句，供关系推荐和可选的语法提示使用。仅给 text 可查看各分句候选，不写入'),
   agent: reviewer.optional().describe('只选择私人库，不生成态度'),
   negated: fields.negated.optional(), confidence: fields.confidence.optional(),
   limit: z.int().min(1).max(8).optional(),
@@ -104,10 +105,13 @@ const predictionFields = z.strictObject({
 const prediction = predictionFields.refine(v => v.adjective === undefined ? v.object !== undefined && v.degree === undefined :
   typeof v.subject === 'string' && v.object === undefined && v.relation === undefined &&
   v.negated === undefined && v.confidence === undefined, '请提供主宾两端，或单独提供主体和形容词')
+const sentence = predictionFields.pick({text:true,agent:true,limit:true}).required({text:true})
+const predictionRequest = z.union([prediction,sentence])
+const predictionItem = predictionFields.partial({subject:true})
 export const predict = predictionFields.partial()
-  .extend({items:z.array(predictionFields).min(1).optional().describe('同一轮待补谓语的判断放在一起，每项独立给出主宾和可选原句')})
-  .refine(v=>v.items ? batchOnly(v) : prediction.safeParse(v).success,
-    '提供一组主宾、主体与形容词，或单独传 items')
+  .extend({items:z.array(predictionItem).min(1).optional().describe('同一轮合并，每项给主宾、形容词判断或单独一句 text')})
+  .refine(v=>v.items ? batchOnly(v) : predictionRequest.safeParse(v).success,
+    '提供原句 text、主宾、主体与形容词，或单独传 items')
 const endpoint = z.union([name, reference])
 const variable = z.strictObject({ var: name.describe('要查的位置，如 Who、What、Where。变量名只用作返回值的键') })
 const pattern = z.strictObject({
@@ -155,7 +159,7 @@ export class Memory {
   private readonly librarySenses = new Map<string, Set<string>>()
   private readonly libraries = new Map<string, { value: Proposition; prior?: Prior; owner: string; shared: boolean }>()
   private readonly books = new Map<string | undefined, Relations>()
-  private readonly programs = new Map<string, LocalProgram>()
+  private readonly programs = new Map<string, LocalProgram & { version?: number }>()
   private common?: ReturnType<typeof importModule>['catalog']
   private readonly privateCatalogs = new Map<string, NonNullable<ReturnType<typeof importModule>['catalog']>>()
 
@@ -242,7 +246,6 @@ export class Memory {
     const version = Number(this.db.prepare('PRAGMA data_version').get()!.data_version)
     if (version !== this.dataVersion) {
       this.invalidate()
-      this.programs.clear()
     }
     this.dataVersion = version
   }
@@ -290,13 +293,28 @@ export class Memory {
     return {name:q.relation.var,wire}
   }
 
-  private read(id: number, agent: string): Entry | undefined {
+  private opinionContent(id: number, agent: string) {
     // Filter by the root before touching any potentially large foreign quotation.
     const p = this.graph.row(id)
     if (p.negated || p.left !== agent || !isAttitude(p.relation) || typeof p.right !== 'number') return
+    return p.right
+  }
+
+  private read(id: number, agent: string): Entry | undefined {
+    if (this.opinionContent(id, agent) === undefined) return
     const opinion = this.graph.get(id)
     const value = readOpinion(agent, opinion)
     if (value) return { id, value }
+  }
+
+  // Review one side of a finding without opening a review or expanding its
+  // proof. A source for the quoted content need not attest to the attitude.
+  private opinionReview(id: number, agent: string) {
+    const content = this.opinionContent(id, agent)
+    if (content === undefined) return
+    const row = ledger(this.graph, agent, id).get(id)
+    return { reviewer:agent, state:row?.state ?? null, reason:row?.reason ?? null, grants:row?.grants ?? [],
+      sources:provenance(this.graph, [id]), content, contentSources:provenance(this.graph, [content]) }
   }
 
   private selected(agent: string): number[] {
@@ -312,26 +330,33 @@ export class Memory {
     return beliefs
   }
 
-  private program(agent: string) {
+  private program(agent: string, base?: Beliefs) {
     const cached = this.programs.get(agent)
-    if (cached) return cached.inputs
+    if (cached && cached.version === this.dataVersion) return cached
+    // A different connection may have only added SQL memories. Reconcile
+    // the active IDs before reusing any part of the previous publication.
     const rows = activeIds(this.graph, agent).map(id => {
       const entry = this.read(id, agent)
       if (!entry) throw Error('失效的私人前提 #' + id)
       return entry
     })
-    if (!rows.length) return []
-    const program = localProgram(this.graph, agent, rows)
-    this.programs.set(agent, program)
-    return program.inputs
+    if (!rows.length && !this.db.prepare('SELECT 1 FROM proofs WHERE reviewer=? AND reason IS NULL LIMIT 1').get(agent)) {
+      this.programs.delete(agent)
+      return
+    }
+    const program = localProgram(this.graph, agent, rows, base ?? this.librariesFor(agent), cached)
+    this.programs.set(agent, { ...program, version:this.dataVersion })
+    return program
   }
 
   private context(agent?: string) {
     const cached = this.contexts.get(agent)
     if (cached) return cached
     const base = this.librariesFor(agent)
-    const current = agent ? base.withActive(this.program(agent)) : base
-    if (!agent || current.localIds().size) this.contexts.set(agent, current)
+    const program = agent && this.program(agent,base)
+    const current = program ? base.withActive(program.inputs) : base
+    if (program) current.install(program.proofs.values())
+    if (!agent || program) this.contexts.set(agent, current)
     return current
   }
 
@@ -376,14 +401,12 @@ export class Memory {
     if (agent) owners.add(agent)
     if (owners.size > 1) throw Error('不能混用不同主体的私人信念')
     const scope = [...owners][0]
-    let snapshot: Beliefs | undefined
     for (const ref of selection) {
       if (typeof ref === 'object') {
         if (!belief) throw Error('引用私人信念需要 belief:true')
-        snapshot ??= this.context(scope)
-        const [current] = saved(this.graph, snapshot, ref.reviewer, ref.key)
+        const current = this.program(ref.reviewer)?.proofs.get(ref.key)
         if (!current) throw Error('信念不存在或依据已变，请重新审查')
-        for (const id of current.sources) rows.set(id, snapshot.entry(id))
+        rows.set(current.entry.id, current.entry)
       } else if (typeof ref === 'string') {
         rows.set(ref, {id:ref, ...this.lib(ref, scope)})
       } else if (scope) {
@@ -394,18 +417,28 @@ export class Memory {
         rows.set(ref, { id: ref, value })
       }
     }
+    const refine = (answer: ReturnType<typeof evaluate>, goal: Proposition) => {
+      if (!scope || rows.size < 2 || !(answer.positive?.distribution || answer.negative?.distribution))
+        return answer
+      const evidence = sharedEvidence(rows, id => this.context(scope).entry(id))
+      if (!evidence) return answer
+      const joint = evaluate(evidence, goal)
+      // Reopening a certificate must not introduce an unselected assertion.
+      return joint.status === answer.status ? joint : answer
+    }
     if (pattern || quantifier || domain) {
       if (goal || !pattern || !quantifier || !domain) throw Error('量化查询使用 pattern、quantifier 和 domain，省略 goal')
       const { name, wire } = this.template(pattern, scope)
       const values = [...rows.values()]
-      const { instances, ...summary } = quantify(values.map(v => v.value), values.map(v => v.prior), wire, quantifier,
-        domain.map(t => typeof t === 'string' ? entity(t) : this.resolve(t, scope)))
+      const terms = domain.map(t => typeof t === 'string' ? entity(t) : this.resolve(t, scope))
+      const { instances, ...summary } = quantify(values.map(v => v.value), values.map(v => v.prior), wire, quantifier, terms)
       return { ...summary, quantifier, instances: instances.map((v, i) =>
-        ({ binding: { [name]: domain[i] }, ...mapEvidence(values, v) })) }
+        ({ binding: { [name]: domain[i] }, ...refine(mapEvidence(values, v),
+          apply(relation(wire.relation), [wire.args[0] ?? terms[i], wire.args[1] ?? terms[i]], 1, wire.negated)) })) }
     }
     if (!goal) throw Error('缺少目标命题')
     const target = this.resolve(goal, scope)
-    if (belief || scope) return evaluate([...rows.values()], target)
+    if (belief || scope) return refine(evaluate([...rows.values()], target), target)
     const ids = [...rows.keys()]
     const { positive, negative, duplicates, association, ...summary } = check([...rows.values()].map(r => r.value), target)
     const map = (indices: readonly number[] | null) => indices?.map(i => ids[i]) ?? null
@@ -431,24 +464,28 @@ export class Memory {
   }
 
   /** No writes, including findings, cache entries and entity allocations. */
-  predict(input: {items:z.input<typeof prediction>[]}): ReturnType<Memory['predictMany']>
-  predict(input: z.input<typeof prediction>): ReturnType<Memory['predictOne']>
-  predict(input: z.input<typeof predict>): ReturnType<Memory['predictOne']> | ReturnType<Memory['predictMany']>
+  predict(input: {items:z.input<typeof predictionItem>[]}): ReturnType<Memory['predictMany']>
+  predict(input: z.input<typeof predictionRequest>): ReturnType<Memory['predictItem']>
+  predict(input: z.input<typeof predict>): ReturnType<Memory['predictItem']> | ReturnType<Memory['predictMany']>
   async predict(input: z.input<typeof predict>) {
     this.sync()
     const v=predict.parse(input)
-    return v.items ? this.predictMany(v.items) : this.predictOne(prediction.parse(v))
+    if (v.items) return this.predictMany(v.items)
+    const hint = v.text ? (await syntaxHints([v.text])).get(v.text) : undefined
+    return this.predictItem(predictionRequest.parse(v), hint, predictionEmbeddings())
   }
 
-  protected async predictMany(items: z.infer<typeof prediction>[]) {
+  protected async predictMany(items: z.infer<typeof predictionItem>[]) {
     const encode = predictionEmbeddings()
     const results = []
     // Bound concurrent model work without imposing a limit on input length.
     for (let i=0; i<items.length; i+=8) {
-      const group=await Promise.allSettled(items.slice(i,i+8).map(async v=>{
-        const parsed = prediction.safeParse(v)
+      const batch = items.slice(i,i+8).map(v=>predictionRequest.safeParse(v))
+      const hints = await syntaxHints(batch.flatMap(r=>r.success && r.data.text ? [r.data.text] : []))
+      const group=await Promise.allSettled(batch.map(async parsed=>{
         if (!parsed.success) throw Error(parsed.error.issues[0].message)
-        return this.predictOne(parsed.data,encode)
+        const v = parsed.data
+        return this.predictItem(v,v.text ? hints.get(v.text) : undefined,encode)
       }))
       for (const row of group) {
         if (row.status==='rejected') {
@@ -456,11 +493,61 @@ export class Memory {
           continue
         }
         // Avoid repeating five full declarations for every selected predicate.
+        if (!('candidates' in row.value)) { results.push(row.value); continue }
         const {candidates,...result}=row.value
         results.push(candidates && result.status!=='suggested' ? {...result,candidates} : result)
       }
     }
     return {results}
+  }
+
+  protected async predictItem(v: z.infer<typeof predictionRequest>, hint: SyntaxHint | undefined,
+    encode: ReturnType<typeof predictionEmbeddings>) {
+    const syntax = hint?.syntax
+    if ('subject' in v) {
+      const result = await this.predictOne(v,encode)
+      if (hint?.warning) result.warnings.push(hint.warning)
+      if (!syntax) return result
+      // Avoid comparing an inner draft against an outer speaker.
+      const only = syntax.length === 1 && syntax[0]
+      if (only) {
+        if (only.subject && typeof v.subject === 'string' && only.subject !== v.subject)
+          result.warnings.push('syntax_subject_mismatch')
+        if (only.object && typeof v.object === 'string' && only.object !== v.object)
+          result.warnings.push('syntax_object_mismatch')
+      }
+      return { ...result, syntax:nestClauses(syntax) }
+    }
+
+    const base = {status:'needs_review' as const,stored:false as const}
+    if (!syntax) return {...base, warnings:[hint?.warning ?? 'syntax_disabled'],
+      reason:'请手动给出完整 subject 和 object，或 subject 和 adjective。'}
+    const warnings = new Set<string>()
+    if (hint?.warning) warnings.add(hint.warning)
+    // A clause may only be quoted, requested or hypothetical. Offer a
+    // relation for its endpoints, never a write-ready assertion per verb.
+    const clauses = []
+    for (const [index,c] of syntax.entries()) {
+      if (hint?.warning || !c.subject || !c.object || c.subjectClause !== undefined ||
+          c.objectClause !== undefined || c.coordinated || c.extra?.length) {
+        clauses.push(c)
+        continue
+      }
+      const pair = prediction.safeParse({subject:c.subject,object:c.object,text:hint?.contexts?.get(index) ?? v.text,
+        limit:v.limit,agent:v.agent})
+      if (!pair.success) { clauses.push(c); continue }
+      try {
+        const advice = await this.predictOne(pair.data,encode)
+        for (const w of advice.warnings) warnings.add(w)
+        const suggestion = advice.status === 'suggested' && 'predicate' in advice ? advice.predicate : undefined
+        clauses.push({...c, suggestedRelation:suggestion?.relation, suggestions:suggestion?.suggestions,
+          senses:advice.senses, candidates:suggestion || !('candidates' in advice) ? undefined : advice.candidates?.map(p=>p.relation)})
+      } catch {
+        warnings.add('relation_unavailable')
+        clauses.push(c)
+      }
+    }
+    return {...base, syntax:nestClauses(clauses), warnings:[...warnings]}
   }
 
   protected async predictOne(v: z.infer<typeof prediction>, encode?: ReturnType<typeof predictionEmbeddings>) {
@@ -650,11 +737,11 @@ export class Memory {
         rows.push({ ref, value:item.value })
       }
       if (agent && id === undefined) {
-        for (const proof of saved(this.graph, beliefs, agent)) {
+        for (const proof of this.programs.get(agent)?.proofs.values() ?? []) {
           const path = proof.verification.positive!
           rows.push({
-            ref:{ kind:'proof', owner:agent, reviewer:agent, key:proof.key, evidence:proof.sources, bounds:path.bounds },
-            value:path.confidence === null ? proof.goal : { ...proof.goal, confidence:path.confidence },
+            ref:{ kind:'proof', owner:agent, reviewer:agent, key:proof.key, evidence:[...proof.sources], bounds:[...path.bounds] },
+            value:proof.entry.value,
           })
         }
       }
@@ -714,7 +801,8 @@ export class Memory {
         nextAfterId = records[limit - 1].id
         break
       }
-      records.push({ ...this.graph.expand(current, depth), ...binding })
+      const review = id !== undefined && agent ? this.opinionReview(current, agent) : undefined
+      records.push({ ...this.graph.expand(current, depth), ...binding, ...(review && {review}) })
     }
     if (entity === undefined) return { records, nextAfterId }
     const info = this.graph.entityInfo(entity)
@@ -742,7 +830,7 @@ export class Memory {
       const graph = new Graph(this.db)
       // Only a deliberate rebuild can recover a missing local program from
       // its original SQL opinions. Normal reviews use compiled prior values.
-      const existing = new Map((input.exportLibrary ? [] : this.program(reviewer)).map(e => [e.id, e]))
+      const existing = new Map((input.exportLibrary ? [] : this.program(reviewer)?.inputs ?? []).map(e => [e.id, e]))
       const { beliefs, ordinary, changes, blocked, duplicates } = manage(graph, reviewer,
         this.librariesFor(reviewer), id => existing.get(id) ?? this.read(id, reviewer),
         input.include ?? [], !!input.resolve, input.repair)
@@ -757,7 +845,7 @@ export class Memory {
       this.db.exec('COMMIT')
       if (published) {
         this.contexts.delete(reviewer)
-        this.programs.set(reviewer, published.program)
+        this.programs.set(reviewer, { ...published.program, version:this.dataVersion })
       }
       return { ...result, changes, blocked, duplicates, active: beliefs.localIds().size,
         pending: state.filter(r => r.state !== 'active' || r.reason)
@@ -810,7 +898,7 @@ export class Memory {
       for (const id of verification.duplicates ?? []) evidenceIds.add(id)
     for (const [id, via] of beliefs.duplicateInputs) if (evidenceIds.has(via)) evidenceIds.add(id)
     const evidence = []
-    const grants = this.db.prepare(`SELECT issuer,priority,time FROM endorsements WHERE reviewer=?
+    const grants = this.db.prepare(`SELECT issuer,priority,time,forced FROM endorsements WHERE reviewer=?
       AND opinion=? AND state='active' AND issuer IS NOT NULL ORDER BY time,rowid`)
     for (const via of evidenceIds) {
       if (typeof via === 'string') {
@@ -818,7 +906,7 @@ export class Memory {
         continue
       }
       const content = this.graph.row(via).right
-      const issuers = scope ? grants.all(scope, via).map(({issuer, priority, time}) => ({issuer, priority, time})) : []
+      const issuers = scope ? grants.all(scope, via).map(describeGrant) : []
       const duplicateOf = beliefs.duplicateInputs.get(via)
       evidence.push({ via, content, issuers, owner:scope, program:scope && programName(this.graph, scope), ...(duplicateOf !== undefined && { duplicateOf }),
         sources: provenance(this.graph, typeof content === 'number' ? [via, content] : [via]) })
@@ -828,8 +916,12 @@ export class Memory {
         goal.args.some(a => a.kind === 'Entity' && query.includes(a.id)) ||
         (target?.relation.id === goal.relation.id && JSON.stringify(target.args) === JSON.stringify(goal.args))
     }
-    const personal = scope ? saved(this.graph, beliefs, scope, undefined, matches, limit)
-      .map(b => ({ key: b.key, goal: describe(b.goal), verification: b.verification })) : []
+    const personal = []
+    if (scope) for (const b of this.programs.get(scope)?.proofs.values() ?? []) {
+      if (!matches(b.goal)) continue
+      personal.push({ key: b.key, goal: describe(b.goal), verification: structuredClone(b.verification) })
+      if (personal.length >= limit) break
+    }
     const imported = [...this.libraries].filter(([, e]) => !e.shared && e.owner === scope)
       .map(([id]) => beliefs.entry(id)).filter(b => matches(b.value))
       .slice(0, limit).map(b => ({ id: b.id, goal: describe(b.value), verification: beliefs.verify(b.value) }))

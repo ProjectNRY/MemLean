@@ -186,8 +186,19 @@ async function decompose(group) {
     'Alice 很缜密。','乔安把手稿装订了。','合同被陈梨公证了。','陈梨说过“唐宁的老师是医生”。',
   ]
   const together = [statements.join('\n')]
+  const attachment = [[
+    'Alice 不认为 Bob 是医生。','Alice 认为 Bob 不是医生。',
+    '陈梨在2024年5月1日说过“唐宁是二十岁”。','陈梨说过“唐宁在2024年5月1日是二十岁”。',
+    '陈梨说过“合同被唐宁公证了”。','陈梨说过“小林二十岁”。',
+  ].join('\n')]
+  const syntax = process.argv.includes('--syntax')
+  if (syntax && !(process.env.MEMLEAN_SYNTAX_URL || settings.MEMLEAN_SYNTAX_URL))
+    throw Error('--syntax requires MEMLEAN_SYNTAX_URL')
+  const batchPrompt = '同一轮的多条判断请用 items 合并调用每个工具。' +
+    (syntax ? '先用 memlean_Predict，每项只传完整原句 text，再核对写入。' :
+      '先用 memlean_Predict，给出主宾或形容词判断及原句，再核对写入。')
   const groups = { baseline:familiar, hint:familiar, example:familiar, transfer, unseen, scope, conditions,
-    sentences, direct:statements, predict:statements, separate:together, batch:together, together }
+    sentences, direct:statements, predict:statements, separate:together, batch:together, together, endpoints:together, attachment }
   const instruction = '请用 memlean_Remember 记住下面的内容。写完后只回复写入的编号。'
   const prompts = {
     baseline: '',
@@ -196,6 +207,8 @@ async function decompose(group) {
     predict: '可先使用 memlean_Predict 获取建议。',
     separate: '可以用 memlean_Predict 获取建议。每次工具调用只处理一条判断。',
     batch: '可以用 memlean_Predict 获取建议。同一轮的多条判断请用 items 合并调用每个工具。',
+    endpoints: batchPrompt,
+    attachment: batchPrompt,
     together: '可以用 memlean_Predict 获取建议。',
     transfer: '',
     unseen: '',
@@ -210,14 +223,15 @@ async function decompose(group) {
     if (group && name !== group) continue
     const cases = groups[name]
     const prompt = instruction + hint + '\n'
-    console.log(JSON.stringify({ model, group: name, prompt, cases: cases.length }))
+    console.log(JSON.stringify({ model, group: name, prompt, cases: cases.length, syntax }))
     async function trialAt(index) {
       const sentence = cases[index]
       const path = join(dir, name + index + '.sqlite')
       const session = structuredClone(config)
-      const advice = ['predict','separate','batch','together'].includes(name)
+      const advice = ['predict','separate','batch','together','endpoints','attachment'].includes(name)
       if (advice) session.permission.memlean_Predict='allow'
       session.mcp.memlean.environment = mcpEnv(path)
+      if (!syntax) session.mcp.memlean.environment.MEMLEAN_SYNTAX_URL = ''
       const trial = { group: name, index, sentence }
       try {
         const events = await runOpenCode(prompt + sentence, session)
@@ -229,12 +243,18 @@ async function decompose(group) {
             if (status!=='completed') return {input,status}
             const response=JSON.parse(state.output)
             const advice = (response.results ?? [response]).map(r=>({status:r.status,choice:r.predicate?.relation,
-              suggestions:r.predicate?.suggestions,warnings:r.warnings}))
+              suggestions:r.predicate?.suggestions,syntax:r.syntax,warnings:r.warnings}))
             return {input,status,advice}
           })
         const memory = new Memory(path)
         try {
-          const { records, nextAfterId } = memory.query({ depth: 0, limit: 32 })
+          const records = []
+          let nextAfterId = 0
+          do {
+            const page = memory.query({ depth:0, afterId:nextAfterId, limit:32 })
+            records.push(...page.records)
+            nextAfterId = page.nextAfterId
+          } while (nextAfterId !== null)
           const rows = records.map(({ counts, ...row }) => row)
           if (!calls.some(c => c.status === 'completed') || !rows.length || nextAfterId) process.exitCode = 1
           return { ...trial, calls, rows, nextAfterId }

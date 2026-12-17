@@ -133,7 +133,7 @@ test('rational extrema survive decimal interchange and budget exhaustion keeps t
   assert.deepEqual(out.positive.distribution,{status:'optimal',exact:['4/15','4/15']})
   assert.deepEqual(out.positive.bounds,[0.266666666666666,0.266666666666667])
   assert.equal(out.positive.confidence,null)
-  const many=Array.from({length:11},(_,i)=>atom('event'+i,0.8))
+  const many=Array.from({length:33},(_,i)=>atom('event'+i,0.8))
   const result=assess(many,many.reduce((x,y)=>and(x,y)))
   assert.deepEqual(result.positive.distribution,{status:'budget'})
   assert.deepEqual(result.positive.bounds,[0,1])

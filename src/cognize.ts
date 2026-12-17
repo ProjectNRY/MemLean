@@ -98,19 +98,16 @@ export function nominations(groups: Group[], reviewed = new Set<number>()) {
   return items
 }
 
-// Materialized theorems are always replayed against the *current* inputs.
-// A stale conclusion is never a seed, including while its proof is rebuilt.
-export function saved(graph: Graph, beliefs: Beliefs, reviewer: string, key?: string,
-  matches?: (goal:Proposition) => boolean, limit = Infinity) {
+// Only used to build a publication or load it under new external premises.
+// The revision context contains inputs only, never its own old conclusions.
+export function replayProofs(graph: Graph, beliefs: Beliefs, reviewer: string) {
   const rows = graph.db.prepare(`SELECT key, goal_id FROM proofs WHERE reviewer = ?
-    AND reason IS NULL ${key ? 'AND key = ?' : ''} ORDER BY rowid DESC`)
+    AND reason IS NULL ORDER BY rowid DESC`)
   const results = []
-  for (const row of rows.iterate(reviewer, ...(key ? [key] : []))) {
+  for (const row of rows.iterate(reviewer)) {
     const goal = graph.get(Number(row.goal_id))
-    if (matches && !matches(goal)) continue
     const current = beliefs.certificate(goal, true)
     if (current?.key === row.key && current.verification.reliable && current.verification.positive) results.push(current)
-    if (results.length >= limit) break
   }
   return results
 }

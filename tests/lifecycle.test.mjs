@@ -190,6 +190,62 @@ test('a probability conflict leaves the library intact until Lean repair, then r
   assert.equal((await prove(C)).status,'unknown')
 })
 
+test('compiled theorems start a new proof, preserve provenance and only edits reach the compiler', async t => {
+  const {m,path,put,consolidate,prove} = setup(t)
+  const a = put({...A,confidence:0.8})
+  const ab = put({...B,when:A,confidence:0.9})
+  const bc = put({...C,when:B,confidence:0.5})
+  const first = consolidate({include:[a,ab,bc]})
+  assert.deepEqual(first.library.compilation,{compiled:3,reused:0,removed:0})
+  const task = first.tasks.find(t=>t.kind==='belief' && t.goal.args[1]==='通行证')
+  const ref = {reviewer,key:task.key}
+  const before = (await prove(C)).positive
+  assert.equal(before.inferenceSteps,2)
+  const admitted = consolidate({adopt:[ref.key]})
+  assert.deepEqual(admitted.library.compilation,{compiled:1,reused:3,removed:0})
+  const check = goal => m.check({belief:true,premises:[ref],goal})
+  assert.equal(check(B).positive.inferenceSteps,0)
+  assert.equal((await prove(B)).positive.inferenceSteps,0)
+  assert.equal(check(A).status,'unknown') // Selecting B does not separately select A.
+  const after = (await prove(C)).positive
+  assert.equal(after.inferenceSteps,1)
+  assert.deepEqual(after.bounds,before.bounds)
+  assert.deepEqual(after.steps,[a,ab,bc])
+  const reader = new Memory(path)
+  t.after(()=>reader.close())
+  const recall = async () => reader.recall({agent,goal:C,query:'Alice'})
+  const reopened = await recall()
+  assert.equal(reopened.verification.positive.inferenceSteps,1)
+  reopened.personal[0].verification.positive.steps.length = 0
+  assert.deepEqual((await recall()).personal[0].verification.positive.steps,[a,ab])
+  const d = put(D)
+  assert.deepEqual(consolidate({include:[d]}).library.compilation,{compiled:1,reused:4,removed:0})
+  assert.deepEqual(consolidate({exportLibrary:true}).library.compilation,{compiled:0,reused:5,removed:0})
+  const denial = put({...A,negated:true})
+  assert.equal(consolidate({include:[denial]}).library,undefined)
+  assert.equal((await prove(C)).positive.inferenceSteps,1)
+  const spill = consolidate({repair:{opinion:denial,side:'lean'}})
+  assert.deepEqual(spill.library.compilation,{compiled:0,reused:3,removed:2})
+  assert.equal((await prove(C)).status,'unknown')
+  assert.equal((await recall()).verification.status,'unknown')
+  assert.throws(()=>check(B),/信念不存在/)
+  assert.equal((await prove(D)).status,'supported')
+})
+
+test('two compiled conclusions retain their common probability constraint without granting the underlying premise', async t => {
+  const {m,put,consolidate,prove} = setup(t)
+  const include = [put({...A,confidence:0.6}),put({...B,when:A}),put({...C,when:A})]
+  const adopt = consolidate({include}).tasks.filter(t=>t.kind==='belief').map(t=>t.key)
+  const goal = {relation:'且',args:[B,C]}
+  const before = await prove(goal)
+  consolidate({adopt})
+  const check = goal => m.check({belief:true,premises:adopt.map(key=>({reviewer,key})),goal})
+  assert.deepEqual(before.positive.bounds,[0.6,1])
+  assert.deepEqual((await prove(goal)).positive,before.positive)
+  assert.deepEqual(check(goal).positive,before.positive)
+  assert.equal(check(A).status,'unknown')
+})
+
 test('removing one source rebuilds an adopted proof along an independent path', async t => {
   const {put,endorse,prove,consolidate} = setup(t)
   const ids = [put(A),put({...B,when:A}),put(D),put({...B,when:D})]
@@ -202,6 +258,7 @@ test('removing one source rebuilds an adopted proof along an independent path', 
   assert.deepEqual(consolidate({include:[other]}).proofChanges,[])
   const out = consolidate({repair:{opinion:other,side:'lean'}})
   assert.equal(out.proofChanges[0].reason,'rebuilt')
+  assert.deepEqual(out.library.compilation,{compiled:1,reused:3,removed:2})
   assert.deepEqual((await prove(B)).positive.steps,ids.slice(2))
   assert.equal(consolidate({resolve:true}).returned.length,0)
   assert.equal((await prove(A)).status,'supported')

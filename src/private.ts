@@ -3,9 +3,9 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameS
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { saved } from './cognize.js'
-import { baseLibrary, canonical, check, commonLibrary, not, recipe, type LibraryData, type Proposition } from './index.js'
-import { Beliefs, type Entry } from './beliefs.js'
+import { replayProofs } from './cognize.js'
+import { baseLibrary, canonical, check, commonLibrary, recipe, type LibraryData, type Proposition } from './index.js'
+import { Beliefs, type Certificate, type CompiledProof, type Entry } from './beliefs.js'
 import { digest, type Graph } from './storage.js'
 
 // Lean identifiers are always generated. Only string literals contain user data.
@@ -36,10 +36,24 @@ export function programName(graph: Graph, reviewer: string, selection = false) {
   return owner + '_' + digest(file + '\0' + origin).slice(0,16) + (selection ? '_export' : '')
 }
 
-// Keep the signed inputs self-contained, before the derived proofs.
-function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string,
-  exportInputs?: number[], inputsOnly = false) {
-  const module = programName(graph, reviewer, !!exportInputs)
+type Theorem = { certificate: Certificate; sources: Entry[]; recipe: string }
+type Declarations = { inputs: Entry[]; theorems: Theorem[] }
+export type LocalProgram = { inputs: Entry[]; proofs: Map<string, CompiledProof> }
+
+// Each theorem carries its complete hypotheses, including inputs that
+// are not exported. This also lets Lean compile a batch of just the edits.
+function declarations(graph: Graph, beliefs: Beliefs, reviewer: string, cached?: LocalProgram): Declarations {
+  const inputs = [...beliefs.localIds()].map(id => beliefs.entry(id))
+  const theorems = replayProofs(graph, beliefs, reviewer).map(certificate => {
+    const sources = certificate.sources.map(id => beliefs.entry(id))
+    const old = cached?.proofs.get(certificate.key)
+    return { certificate, sources, recipe: old?.recipe ?? recipe(sources.map(s => s.value), certificate.goal) }
+  })
+  return { inputs, theorems }
+}
+
+function privateModule(graph: Graph, reviewer: string, rows: Declarations, selection = false) {
+  const module = programName(graph, reviewer, selection)
   const origin = graph.db.prepare('SELECT token FROM library_origin').get()!.token
   const code = ['-- MemLean origin ' + origin, 'import MemLean.Core.BaseLib', '', 'open MemLean MemLean.Core.BaseLib', 'namespace ' + module,
     'set_option maxRecDepth 4096', 'set_option maxHeartbeats 2000000', '']
@@ -66,27 +80,20 @@ function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string,
     nodes.set(key, name)
     return name
   }
-  const inputs: string[] = []
-  const active = beliefs.localIds()
-  const selection = exportInputs ? new Set(exportInputs) : active
-  for (const id of selection) {
-    if (!active.has(id)) throw Error('只能导出已生效的私人前提')
-    inputs.push(`given "input_${id}" ${term(beliefs.entry(id).value)}`)
-  }
+  const inputs = rows.inputs.map(({id,value}) => `given "input_${id}" ${term(value)}`)
   code.push('', 'def inputs : Library where', '  owner := ⟨' + literal(reviewer) + '⟩',
     '  entries := [' + (inputs.length ? '\n    ' + inputs.join(',\n    ') : '') + ']', '')
   const header = code.join('\n')
   const derived: string[] = []
-  for (const b of inputsOnly ? [] : saved(graph, beliefs, reviewer)) {
-    const target = b.verification.positive ? b.goal : not(b.goal)
+  for (const {certificate:b, sources, recipe:expression} of rows.theorems) {
+    const target = b.goal
     const goal = term(target)
-    const sources = b.sources.map(id => beliefs.entry(id))
     const args = sources.map(s => term(s.value))
     const context = 'sources_' + b.key
     const theorem = 'belief_' + b.key
     code.push(`def ${context} : List Proposition := [${args.join(', ')}]`)
     const scoped = target.relation.id === '限定'
-    const proof = recipe(sources.map(s => s.value), target).replace(/#(\d+)/g, (_, i) =>
+    const proof = expression.replace(/#(\d+)/g, (_, i) =>
       scoped ? `(Qualification.useInstance ${context} ${goal} ${i} (by decide))`
         : `(useSource ${context} ${args[Number(i)]} ${i} rfl)`)
     const hypotheses = scoped ? `Qualification.hypotheses ${context} ${goal}` : `${context}.map logical`
@@ -104,37 +111,57 @@ function privateModule(graph: Graph, beliefs: Beliefs, reviewer: string,
   return { module, path, entries: inputs.length + derived.length, source, header }
 }
 
-export type LocalProgram = { fingerprint:string; inputs:Entry[] }
-
-function compile(module:string, source:string, count:number, cached?:LocalProgram): LocalProgram {
-  const fingerprint = digest(source)
-  if (fingerprint === cached?.fingerprint) return cached
-  const replay = importModule(module + '.lean', source)
-  if (replay.entries.length !== count) throw Error('导出的条目数不一致')
-  const inputs = replay.entries.flatMap(({id, value}) => {
-    const key = id.split(':')[2]
-    return /^input_[1-9]\d*$/.test(key) ? [{id:Number(key.slice(6)), value}] : []
+// Reuse only the previous successful publication for this owner and DB.
+// The certificate key covers goal, proof, selected sources and prior bounds.
+function compile(graph: Graph, reviewer: string, rows: Declarations, cached?: LocalProgram) {
+  const previous = new Map(cached?.inputs.map(e => [e.id,e]))
+  const delta = {
+    inputs: rows.inputs.filter(e => JSON.stringify(previous.get(e.id)?.value) !== JSON.stringify(e.value)),
+    theorems: rows.theorems.filter(t => !cached?.proofs.has(t.certificate.key)),
+  }
+  const compiled = delta.inputs.length + delta.theorems.length
+  const reused = rows.inputs.length + rows.theorems.length - compiled
+  const removed = previous.size + (cached?.proofs.size ?? 0) - reused
+  const checked = new Map<string,Entry>()
+  if (compiled) {
+    const part = privateModule(graph, reviewer, delta)
+    const replay = importModule(part.module + '.lean', part.source)
+    if (replay.owner !== reviewer || replay.entries.length !== compiled) throw Error('导出的主体或条目数不一致')
+    for (const e of replay.entries) checked.set(e.id.split(':')[2], e)
+  }
+  const inputs = rows.inputs.map(({id}) => {
+    const entry = checked.get('input_' + id) ?? previous.get(id)
+    if (!entry) throw Error('缺少已编译的私人前提 ' + id)
+    return { id, value:entry.value }
   })
-  return { fingerprint, inputs }
+  const proofs = new Map<string,CompiledProof>()
+  for (const {certificate, recipe} of rows.theorems) {
+    const { key, verification } = certificate
+    const row = checked.get(key) ?? cached?.proofs.get(key)?.entry
+    if (!row || !verification.positive) throw Error('缺少已编译的私人定理 ' + key)
+    const entry = { ...row, proof:verification.positive }
+    proofs.set(key, { ...certificate, entry, recipe })
+  }
+  return { program:{ inputs, proofs }, compilation:{ compiled, reused, removed } }
 }
 
-// A local DB links signed inputs to their sources. Recompile only the exact
-// generated input declarations. Never execute a file discovered next to SQL.
-// Derived proofs are replayed separately against the current public premises.
-export function localProgram(graph: Graph, reviewer: string, rows: Entry[]): LocalProgram {
+// On cold start regenerate only trusted declarations, under the currently
+// loaded shared/imported premises. Never run a file discovered next to SQL.
+export function localProgram(graph: Graph, reviewer: string, rows: Entry[], base: Beliefs, cached?: LocalProgram): LocalProgram {
   const direct = new Beliefs().withActive(rows)
-  const expected = privateModule(graph, direct, reviewer, undefined, true)
+  const inputs = [...direct.localIds()].map(id => direct.entry(id))
+  const expected = privateModule(graph, reviewer, {inputs, theorems:[]})
   const file = expected.path
   if (!file || !existsSync(file) || !readFileSync(file,'utf8').startsWith(expected.header))
     throw Error('本地私人库缺失或与来源不符，请核对后用 Cognize 的 exportLibrary 重建')
-  return compile(expected.module, expected.source, expected.entries)
+  const {theorems} = declarations(graph, base.withActive(inputs), reviewer, cached)
+  return compile(graph, reviewer, {inputs,theorems}, cached).program
 }
 
-function publish({ source, header, ...info }: ReturnType<typeof privateModule>, cached?:LocalProgram) {
+function publish({ source, header, ...info }: ReturnType<typeof privateModule>) {
   const { path } = info
-  const program = compile(info.module, source, info.entries, cached)
-  if (!path) return { library:{ ...info, source }, program }
-  if (existsSync(path) && readFileSync(path, 'utf8') === source) return { library:info, program }
+  if (!path) return { ...info, source }
+  if (existsSync(path) && readFileSync(path, 'utf8') === source) return info
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const stage = path + '.' + process.pid + '.tmp'
   try {
@@ -143,14 +170,19 @@ function publish({ source, header, ...info }: ReturnType<typeof privateModule>, 
   } finally {
     rmSync(stage, { force: true })
   }
-  return { library:info, program }
+  return info
 }
 
 export function writeModule(graph: Graph, beliefs: Beliefs, reviewer: string, exportInputs?: number[], cached?:LocalProgram) {
-  // A selective export must not replace the author's working program.
-  const selected = exportInputs && publish(privateModule(graph, beliefs, reviewer, exportInputs))
-  const full = publish(privateModule(graph, beliefs, reviewer), cached)
-  return { library:selected?.library ?? full.library, program:full.program }
+  const rows = declarations(graph, beliefs, reviewer, cached)
+  const selection = exportInputs && new Set(exportInputs)
+  const inputs = selection && rows.inputs.filter(e => selection.has(Number(e.id)))
+  if (selection && inputs?.length !== selection.size) throw Error('只能导出已生效的私人前提')
+  const {program, compilation} = compile(graph, reviewer, rows, cached)
+  // Portable files remain standalone, even after a deletion-only update.
+  const selected = inputs && publish(privateModule(graph, reviewer, {...rows,inputs}, true))
+  const full = publish(privateModule(graph, reviewer, rows))
+  return { library:{ ...(selected ?? full), compilation }, program }
 }
 
 function readLibrary(module: string, data: LibraryData) {
@@ -191,16 +223,22 @@ export function importModule(path: string, generated?: string) {
   const tmp = mkdtempSync(join(tmpdir(), 'memlean-import-'))
   try {
     const name = module + '.lean'
-    if (generated === undefined) copyFileSync(path, join(tmp, name))
-    else writeFileSync(join(tmp, name), generated)
     copyFileSync(pin, join(tmp, 'lean-toolchain'))
     const env: NodeJS.ProcessEnv = { ...process.env, LEAN_PATH: [join(root, '.lake/build/lib/lean'), tmp].join(delimiter) }
     delete env.MEMLEAN_MODEL_KEY
     const run = (...args: string[]) => execFileSync(lean, args, {
       cwd: tmp, env, windowsHide: true, timeout: 60000, encoding: 'utf8', maxBuffer: 16 << 20, stdio: 'pipe',
     })
-    run('-o', module + '.olean', name)
-    writeFileSync(join(tmp, 'Load.lean'), `import ${module}\ndef main : IO Unit := MemLean.Core.BaseLib.Library.emit ${module}.library ${generated === undefined}\n`)
+    // Local declarations are generated here. Check them and emit the
+    // verified priors in one Lean invocation. Keep operator modules separate
+    // so their own imports, namespaces or main cannot alter the loader.
+    let source = generated
+    if (source === undefined) {
+      copyFileSync(path, join(tmp, name))
+      run('-o', module + '.olean', name)
+      source = 'import ' + module
+    }
+    writeFileSync(join(tmp, 'Load.lean'), `${source}\ndef main : IO Unit := MemLean.Core.BaseLib.Library.emit ${module}.library ${generated === undefined}\n`)
     return readLibrary(module, JSON.parse(run('--run', 'Load.lean')))
   } catch (err) {
     const detail = err as { stdout?: string; message: string }

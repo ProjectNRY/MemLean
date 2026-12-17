@@ -27,34 +27,65 @@ Query、Predict 和 Remember 都支持单条和批量。批量请求只传 `{"it
 3. 确认方向。动作从施事指向受事，把字句和被字句都要还原这两个位置。时间、地点、原文和发言人分别附到对应层。来源缺失时不要编造。
 4. 谓语明确的判断留到写入时直接提交。将需要选词或核对限定的判断收集到 Predict。每项保留 subject 和 object，另附 text 供选词。转述只需预测内层有疑问的谓语。
 
-例如同一轮提到“Alice 的老师是医生”“小林在 T0 时二十岁”和“乔安把手稿装订了”。先用一次 Predict 问前两项。
+若已配置语法服务，拿不准端点或修饰范围时可把完整原句合在一次 Predict 里。每项只需 text。
+
+```json
+{"items":[{"text":"Alice 不认为 Bob 是医生。"},{"text":"Alice 认为 Bob 不是医生。"}]}
+```
+
+在 results 中逐项看 syntax。subject 和 object 都可嵌套分句。第一句的“不”在外层“认为”的 modifiers 中，第二句的“不”在内层“是”的 modifiers 中。先核对 MemLean 给出的 suggestedRelation，再用一次 Remember 提交。
+
+```json
+{"items":[
+  {"relation":"认为","negated":true,"args":["Alice",{"relation":"职业是","args":["Bob","医生"]}]},
+  {"relation":"认为","args":["Alice",{"relation":"职业是","args":["Bob","医生"],"negated":true}]}
+]}
+```
+
+time 限定所在分句。发言日期限定“曾说过”，内容中的日期限定内层内容。普通转述写一次“曾说过”即可。source 会为内容生成一层发言，只在有明确发言事件时使用。extra 提示还有其他论元，coordinated 提醒检查名称边界。“他叫汤姆去拿外衣”里的“拿”无法证明汤姆已经拿了外衣。可以忽略候选或整句跳过。
+
+“Alice 购买电脑导致 Bob 取消订单”可以把“购买”和“取消”两个分句分别放进主语和宾语。仍须由写作者判断是否有依据采用某个形式化关系。若 subject 或 object 是数组，各分句共享这个位置。例如转述里的两个判断都要保留转述者，不能据此自动使用“且”或“或”。
+
+遇到 syntax_partial 时，只把留下的片段用于核对原句。脱离外层的片段可能仍然属于引语、态度或请求。不要把它们逐项写成独立事实。需要选词时，可显式给定主宾再调用 Predict。
+
+若返回 syntax_disabled、syntax_unavailable、syntax_empty 或 syntax_invalid，自行选定两端后走下面的流程。已给出主宾和 text 时，遇到 syntax_subject_mismatch 或 syntax_object_mismatch 要对照原句检查。工具会保留原草稿。
+
+例如同一轮提到“Alice 的老师是医生”“小林在 2026-12-01 时二十岁”和“乔安把手稿装订了”。先用一次 Predict 问前两项。
 
 ```json
 {"items":[
   {"subject":"Alice 的老师","object":"医生","text":"Alice 的老师是医生。"},
-  {"subject":"小林","object":"二十岁","text":"小林在 T0 时二十岁。"}
+  {"subject":"小林","object":"二十岁","text":"小林在 2026-12-01 时二十岁。"}
 ]}
 ```
 
-核对 predicate 的用法和 draft。确认“职业是”和“年龄”后，把原句中的 T0 限定到年龄命题，再加上动作。一次 Remember 提交三项。
+核对 predicate 的用法和 draft。确认“职业是”和“年龄”后，用原句中的日期限定年龄命题，再加上动作。一次 Remember 提交三项。
 
 ```json
 {"items":[
   {"relation":"职业是","args":["Alice 的老师","医生"]},
-  {"relation":"限定","args":[{"relation":"年龄","args":["小林","二十岁"]},"T0"]},
+  {"relation":"限定","args":[{"relation":"年龄","args":["小林","二十岁"]},"2026-12-01"]},
   {"relation":"装订","args":["乔安","手稿"]}
 ]}
 ```
 
 - 已选关系可传 relation 核对。ready 表示结构可用，new 表示新名称，suggested 表示模型推荐。三者都需要核对原意。needs_review 时看 senses 和候选，用上下文确认义项或重新拆分。没有合适候选可命名短而明确的新谓语。
-- 查看 predicate.suggestions 和 related。比如“年龄”提示核对适用时间。“小林二十岁”不能补出今年。已知具体日期时写 `{"relation":"限定","args":[{"relation":"年龄","args":["小林","二十岁"]},"T0"]}`。when 会生成条件规则，不能填日期。
+- 查看 predicate.suggestions 和 related。比如“年龄”提示核对适用时间。“小林二十岁”不能补出今年。日期明确时按上例使用“限定”。命题上的 when 会生成条件规则，不能填日期。
 - 性质判断可给 Predict 或 Remember 传 `{"subject":"Alice","adjective":"缜密","degree":"很"}`。Lean 将其构造为（（Alice，特征，缜密），程度，很）。没有明确程度时省略 degree。否定或嵌套用完整三元组。
 - Predict 不写入。existingId 表示本地已有相同结构。检查 warnings 和 verification，建议本身不能用作证据。Predict 的 agent 只选择私人库。Remember 的 agent 会额外包一层“认为”，只提交核对过的命题。
 - 批量建议已选中时直接读 predicate 和 draft。待复核时看 candidates。invalid 项可根据 error 修正，其他项仍可使用。各项独立，不能将同批建议拿来支持另一项。
 
 ## Remember
 
-有可引用的原文时，可在最外层附 `"original":{"name":"W17","wiki":"逐字原文"}`。它通过“原文”关系指向存有正文的实体。同名异文会回滚整次写入。事件用“发生在”明确连接动作命题和事件实体。
+### 实体命名
+
+实体名在同一记忆库中跨会话、跨主体复用。普通实体沿用原名，歧义用 `名称_(说明)` 区分。事件名要能说明谁做了什么。重复发生的动作优先用来源中已有的订单号、公告号或消息定位消歧，带上来源名称，避免不同系统的编号碰撞。
+
+- 先查已有记录。确认同一次发生就复用完整事件名，后来补充地点或时间也沿用原名。新的发生单独命名。
+- 事件和记录该事件的原文各有实体名。同一份原文可以关联多个事件。下例中的编号都假定由来源提供，勿照抄或自行编造。会话内的顺序号只能临时指代，不能区分长期记忆中的实体。
+- 缺少区分依据时，先保留能确认的内容和原文，交给宿主核对身份或提供稳定标识。名称里的信息需要参与推理时，另写对应的命题。
+
+有可引用的原文时，可在最外层附 `"original":{"name":"白卡通知原文_(北馆公告BK-7F2)","wiki":"小林持有白卡，可进入北馆。"}`。它通过“原文”关系指向存有正文的实体。同名异文会回滚整次写入。
 
 ### 直接提交三元组
 
@@ -62,19 +93,17 @@ Query、Predict 和 Remember 都支持单条和批量。批量请求只传 `{"it
 
 同批复用时，给较早的一项加唯一的 key，后面的主宾或条件可用 `{"local":"该名称"}` 引用它返回的根命题。Wiki 没有命题编号。key 在本次调用结束时失效。跨调用只用实际返回的 ref 编号。输入或引用错误会使整批失败，按报错位置修正后重交整批。逻辑冲突会保留命题和提示，留给后续复审。
 
-只知道“甲说过 P”时写 `(甲,曾说过,P)`，不补态度或虚构发言编号。知道发言事件时直接给 P 增加 `source`，例如 `{"who":"小林","event":"S0","when":"T0","what":"msg42#3","how":"口述","confidence":0.9}`。who 和 event 必填。what 填原文实体名。该分数只属于发言。返回的 id、speech、occurrence 分别指内容、发言、发言的发生。不要把“说过 P”或“赞同某人说过 P”当作赞同 P。
+只知道“甲说过 P”时写 `(甲,曾说过,P)`，不补态度或虚构发言编号。知道发言事件时直接给 P 增加 `source`，例如 `{"who":"小林","event":"小林说明白卡_(北馆访谈FT-42第3段)","when":"2026-12-01","what":"北馆访谈原文_(FT-42第3段)","how":"口述","confidence":0.9}`。who 和 event 必填。what 填原文实体名。该分数只属于发言。返回的 id、speech、occurrence 分别指内容、发言、发言的发生。不要把“说过 P”或“赞同某人说过 P”当作赞同 P。
 
 BaseLib 声明“事件”和“原文”两个类别实体。写入“发生在”和“原文”会自动记录宾语的类别，无须另调工具。原文正文可与发言一次写入。
 
 ```json
-{"relation":"持有","args":["小林","白卡"],"source":{"who":"前台","event":"发言001","what":"通知001","wiki":"小林持有白卡，可进入北馆。"}}
+{"relation":"持有","args":["小林","白卡"],"source":{"who":"前台","event":"前台发布白卡通知_(北馆公告BK-7F2)","what":"白卡通知原文_(北馆公告BK-7F2)","wiki":"小林持有白卡，可进入北馆。"}}
 ```
 
-同一份原文复用 what。查 `Query({"entity":"通知001"})` 的 entityInfo.wiki 取全文。自动写入同名异文会回滚，先核对原文。没有发言人时可把实际命题编号与原文实体连成 `(P,原文,通知001)`，再单独写 Wiki。Recall 的 sources.originals 列出直接原文，sources.reports[].what 列出发言对应的原文实体。
+同一份原文复用 what。查 `Query({"entity":"白卡通知原文_(北馆公告BK-7F2)"})` 的 entityInfo.wiki 取全文。自动写入同名异文会回滚，先核对原文。没有发言人时可直接用 original。Recall 的 sources.originals 列出直接原文，sources.reports[].what 列出发言对应的原文实体。
 
-事件使用独立实体。先记 P1=(Alice,买下,电脑)，再记 P2=(P1,发生在,E0)。同一交易的 P3=(Alice,支付,5000元) 也通过 (P3,发生在,E0) 归入 E0。地点可写 (E0,地点,上海)。保留动作的主语和宾语，避免把动作拆成买方、商品等角色字段。另一次购买使用新事件实体。只对本次购买的判断应引用 P2。
-
-单独调用 `Remember({"entity":"E0","wiki":"Alice 在上海购买电脑的那次交易"})` 可为任意实体写入或替换 Wiki，传 wiki:null 清除。更新前按实体查询已有说明。Wiki 不产生可引用的命题编号。
+将动作命题通过“发生在”连接到事件实体，保留动作的主语和宾语。完整写入示例见[事件与实体 Wiki](#事件与实体-wiki)。
 
 ```json
 {"relation":"持有","args":["小林","白卡"]}
@@ -165,7 +194,7 @@ Recall 的 `senses` 提供同名候选与引用编号，`entityHints` 提供匹�
 
 ### 用变量提问
 
-填空时传 query 和 pattern，变量只能放在 pattern 中。要核验完整命题再传 goal。把已知关系和已知位置写完整，给待查位置取一个名字。按原名引用实体，事件 E0 只填 `"E0"`，命题 1 用 `{"ref":1}`。下面的 Recall 问常识库中太阳从哪里升起。
+填空时传 query 和 pattern，变量只能放在 pattern 中。要核验完整命题再传 goal。把已知关系和已知位置写完整，给待查位置取一个名字。事件使用已存的完整实体名，命题 1 用 `{"ref":1}`。下面的 Recall 问常识库中太阳从哪里升起。
 
 ```json
 {"query":"太阳从哪里升起","pattern":{"relation":"升起于","args":["太阳",{"var":"Where"}]}}
@@ -177,10 +206,10 @@ Recall 的 `senses` 提供同名候选与引用编号，`entityHints` 提供匹�
 |---|---|
 | 谁曾说过本地命题 1 | `{"relation":"曾说过","args":[{"var":"Who"},{"ref":1}]}` |
 | Bob 说过什么 | `{"relation":"曾说过","args":["Bob",{"var":"What"}]}` |
-| 事件 E0 在何处发生 | `{"relation":"地点","args":["E0",{"var":"Where"}]}` |
-| 何时发生 | `{"relation":"时间","args":["E0",{"var":"When"}]}` |
-| 采用什么方式 | `{"relation":"方式","args":["E0",{"var":"How"}]}` |
-| 明确记录的原因 | `{"relation":"原因","args":["E0",{"var":"Why"}]}` |
+| 本次购机在何处发生 | `{"relation":"地点","args":["Alice购买电脑_(星河商城订单SH-7K4M)",{"var":"Where"}]}` |
+| 何时发生 | `{"relation":"时间","args":["Alice购买电脑_(星河商城订单SH-7K4M)",{"var":"When"}]}` |
+| 采用什么方式 | `{"relation":"方式","args":["Alice购买电脑_(星河商城订单SH-7K4M)",{"var":"How"}]}` |
+| 明确记录的原因 | `{"relation":"原因","args":["Alice购买电脑_(星河商城订单SH-7K4M)",{"var":"Why"}]}` |
 
 变量名不决定含义。What 可绑定到整条命题。“原因”是示例自定义关系。没有记录时保留空结果。解释为何能推出某结论时，核对 `verification` 和 `evidence`。不要把证明步骤当成事件原因，也不要把变量或缺失值当实体写入。
 
@@ -201,7 +230,7 @@ Recall 的 `senses` 提供同名候选与引用编号，`entityHints` 提供匹�
 
 用 `{"library":true,"agent":"小澄"}` 列出公共公理、该主体的导入项、生效前提和收纳证明。kind 为 input 时 via 指向意见，kind 为 proof 时用 reviewer 和 key 引用。库编号保留完整的 lib:模块名:条目。
 
-用 `{"references":1,"relation":"发生在","depth":0}` 反查直接引用 P1 的事件记录。再按 `{"entity":"E0","depth":1}` 汇集该事件的动作和属性。entityInfo.wiki 是实体说明全文。
+用 `{"references":1,"relation":"发生在","depth":0}` 反查直接引用命题 1 的事件记录。再用返回的事件实体名查询动作和属性。entityInfo.wiki 是实体说明全文。
 
 ## Recall
 
@@ -213,7 +242,7 @@ entityHints 提供实体名与 Wiki 摘录，供消歧。多个义项仍可能�
 {"agent":"Nyirusu","reading":[2],"query":"小林持有白卡吗","goal":{"ref":1}}
 ```
 
-只读取主语匹配的肯定形式态度，解包一层。reading 只覆盖本次输入，省略则使用该主体上次 Cognize 保存的阅读集合。让主体读到“甲认为乙认为 P”时，不要擅自把内层“乙认为 P”作为乙的单独阅读输入。readings 标明来源 via 和内容编号 content。用 verification 核对生效库，readingVerification 单列假设推演，禁止混报。sources 是目标出处，evidence 是证明中各步的依据和授权人。即使 unknown 也应注明已知的发言、原文定位及相应标注。personal 是本地重验的收纳条目，imported 是导入条目，knowledge 提供有依据的分类扩展。词向量、模型推荐和 path 中的共享实体都不能证明命题。
+只读取主语匹配的肯定形式态度，解包一层。reading 只覆盖本次输入，省略则使用该主体上次 Cognize 保存的阅读集合。让主体读到“甲认为乙认为 P”时，不要擅自把内层“乙认为 P”作为乙的单独阅读输入。readings 标明来源 via 和内容编号 content。用 verification 核对生效库，readingVerification 单列假设推演，禁止混报。sources 是目标出处，evidence 是证明中各步的依据和授权人。即使 unknown 也应注明已知的发言、原文定位及相应标注。personal 列出本地已编译的收纳条目及其原证明，imported 是导入条目，knowledge 提供有依据的分类扩展。词向量、模型推荐和 path 中的共享实体都不能证明命题。
 
 ## Check
 
@@ -229,7 +258,9 @@ CommonLib 随项目编译，默认启用。用 Query 查看 `{"id":"lib:CommonLi
 
 当 `probabilityConflict:true` 时，即使 status 是 supported，当前路径的概率约束也不相容。报告 blockers 和 supplemental，交给 Cognize 复核。不要据此补一条否定命题。没有报告冲突也只说明已检查的局部约束通过。
 
-有 distribution 时，optimal 的 exact 给出选中约束下的上下界分数。循环小数的 bounds 向外取整。infeasible 表示这些约束没有共同分布。budget 表示保留原有保守区间。字段缺省时没有这次联合优化的结论。不要把各分支当成独立证据相乘。
+有 distribution 时，optimal 的 exact 给出选中约束下的上下界分数。循环小数的 bounds 向外取整。infeasible 表示某个分量没有共同分布，先按 blockers 回查该分量的依据。budget 表示联合优化未完成，只能报告保留的局部界。字段缺省时没有这次联合优化的结论。
+
+一次联合优化最多选择 32 个不同原子，包含证明路径和补充依据。复杂的连通图可能提前耗尽预算。整条提交需要核验的目标和相关依据，让 Lean 判断哪些部分可以分解。不要手动拆开共享前提、删除冲突来源或将无共同约束的分支概率相乘。
 
 每次最多推导 256 步。给定前提在第 0 步生效，并行分支取最长依赖链。精确检查读 `inferenceSteps.positive` 和 `inferenceSteps.negative`，概率推演和 Recall 读各方向证据中的 `inferenceSteps`。一条直链可以有 257 个依据编号和 256 步推导。遇到 `incomplete` 时报告核验未完成。原因 `inference_limit` 表示仍有相关推导待核验，`request_limit` 表示 Recall 无法完整传入材料。保留原始依据，避免删掉潜在反证来获取确定答案。
 
@@ -269,6 +300,17 @@ try {
 
 MCP 提供六个工具。只有宿主可登记授权元数据。收纳后保留 SQL 引用。后续 Remember 和带 agent 的 Recall 返回 findings 时，用 opinion 定位意见，用 via 核对现有依据。verification 仍是当前库的推演结果。不要用待审意见覆盖该结果。
 
+复审前用一次 Query 对照双方。假设某项 finding 的 reviewer 为 Nyirusu，opinion 为 8，via 为 [2,5]，就按实际编号提交如下请求。
+
+```json
+{"items":[{"agent":"Nyirusu","id":8},{"agent":"Nyirusu","id":2},{"agent":"Nyirusu","id":5}]}
+```
+
+每个匹配该主体的本地意见在 `records[].review` 中分别列出意见的出处 `sources` 和被引用内容的出处 `contentSources`。查原文用返回的实体名再做 Query。有人转述 P 不足以证明该主体认可 P。若 via 是库编号，则查条目的 owner 和内容。复审时核对以下信息。
+
+- `state` 和 `reason` 说明这条意见的处理状态。空状态表示没有收纳或审查记录。检查推导结论是否仍受支持，用 Recall 的 verification。
+- `grants` 列出宿主登记的授权。`force:true` 表示该发起人提出过强制请求，仍须检查是否实际收纳。Recall 的 `evidence[].issuers` 和 Cognize 的 `pending[].grants` 使用相同标记。授权可以和原文依据同时存在。
+
 - 对 ¬P1[0.2]，下一轮 Cognize 会复核重复。duplicates 中 removed 为 true 时，SQL 意见编号已删除，后续使用 via。若有引用或来源，保留原编号。
 - 对 ¬P1[0.3]，先查 pending 和 blocked。即使有 force 也不会自动外溢。假设冲突意见编号为 8，明确选定修复侧后，在后续调用中使用以下两种操作之一。
 - 撤回 SQL 侧意见用 `Cognize({"reviewer":"Nyirusu","repair":{"opinion":8,"side":"sql"}})`。保留原文、事件和生效信念。
@@ -278,21 +320,25 @@ MCP 提供六个工具。只有宿主可登记授权元数据。收纳后保留 
 
 重提已收纳推导的赞同编号只会重验依据。遇到 `lost_support`，看 `returned[].evidence` 查原始依据，补充独立来源后重新核验。遇到 `repair_pending`，先按 `blocked[].via` 找到尚未裁决的意见。裁决后复查 `pending`，仍需收纳时再明确提交。若报告 `inference_conflict`，核对 `conflicts` 中模拟出的两条路径，勿把模拟加入的前提当成已经生效的信念。
 
+已发布的信念可以直接引用。只选定信念 B 时，Check 可用 B，不能从引用获得 B 原来的全部前提。inferenceSteps 表示本次推导深度，直接读取 B 为 0。原证明仍可追溯。发布后查看 library.compilation，compiled、reused、removed 分别是本次编译、复用和退出的声明数。仅外溢时可能无需启动 Lean 编译器。无需在每次写入后导出或手动重编。
+
 ## 事件与实体 Wiki
 
-一次购买用实体 E0 标识。“Alice 买下电脑”是可以独立引用的命题 P1。“P1 发生在 E0”是另一条命题 P2。其他动作也归入 E0，时间和地点可以直接描述 E0。下面一次 Remember 完成写入。
+假设星河商城订单 SH-7K4M 记录了 Alice 在上海买电脑并支付 5000 元。“Alice 买下电脑”是可以独立引用的命题 P1。将 P1 和付款命题分别关联到同一事件。下面一次 Remember 完成写入。
 
 ```json
 {"items":[
-  {"entity":"E0","wiki":"Alice 在上海购买电脑的那次交易"},
+  {"entity":"Alice购买电脑_(星河商城订单SH-7K4M)","wiki":"Alice 在上海购买电脑的那次交易"},
   {"key":"购买","relation":"买下","args":["Alice","电脑"]},
-  {"relation":"发生在","args":[{"local":"购买"},"E0"]},
-  {"relation":"发生在","args":[{"relation":"支付","args":["Alice","5000元"]},"E0"]},
-  {"relation":"地点","args":["E0","上海"]}
+  {"key":"本次购买","relation":"发生在","args":[{"local":"购买"},"Alice购买电脑_(星河商城订单SH-7K4M)"]},
+  {"relation":"发生在","args":[{"relation":"支付","args":["Alice","5000元"]},"Alice购买电脑_(星河商城订单SH-7K4M)"]},
+  {"relation":"地点","args":["Alice购买电脑_(星河商城订单SH-7K4M)","上海"]}
 ]}
 ```
 
-已知 E0，直接用 `Query({"entity":"E0","depth":1})` 读出购买、付款和地点。只知道 P1 时，先用 `Query({"references":1,"relation":"发生在","depth":0})` 找到对应事件，将 1 换成实际编号。只展开 P2 时，看不到同属 E0 的付款。再次购买同类电脑时可复用 P1，另记 `(P1,发生在,E1)`，将新付款归入 E1。
+用 `Query({"entity":"Alice购买电脑_(星河商城订单SH-7K4M)","depth":1})` 读出购买、付款和地点。只知道 P1 时，先用 `Query({"references":1,"relation":"发生在","depth":0})` 找到对应事件，将 1 换成实际编号。再次购买同类电脑时可以复用 P1，另记新订单对应的事件和付款。只对第一笔交易的判断应引用“本次购买”返回的命题编号。
+
+更新 Wiki 前按实体名查已有说明。单独传 entity 和 wiki 可写入或替换说明，传 wiki:null 清除。Wiki 不产生可引用的命题编号。
 
 ## 前置知识和私人 Lean 库
 
@@ -308,6 +354,8 @@ MCP 提供六个工具。只有宿主可登记授权元数据。收纳后保留 
 在源码目录构建后运行 `npm test` 做离线回归。`npm run test:inference` 单独检查 256 步边界、反证、多路径、限定传播、私人库证明重放、常识和量词。运行 `npm run test:mcp` 检查真实模型网关。`npm run test:deepseek` 通过 OpenCode 执行合成检索与主体推演样例。`-- --lexical` 切换到本地字词检索，`-- --logic-only` 只复测假设推演，`-- --private-only` 只复测私人库，`-- --slots` 检查一次调用的变量绑定及来源选择，`-- --events` 单独检查重复购买、Wiki 消歧、属性绑定及量词。
 
 用 `npm run test:deepseek -- --lexical --decompose=unseen` 观察自然语言写入。可改为 `baseline`、`hint`、`example`、`transfer`、`scope` 或 `conditions` 切换题组。换成 `--reuse=plain`、`lookup`、`focused`、`guided` 或 `control` 检查已有命题的复用与区分。查看实际调用和写回的三元组，工具调用成功只说明写入完成。
+
+对照首次写入时，运行 `node tests/deepseek.mjs --decompose=endpoints` 和 `node tests/deepseek.mjs --decompose=endpoints --syntax`，把标准输出各存成一个 jsonl 文件。将 endpoints 换成 attachment 可测否定、时间、引述和被动。使用 `node tests/score-predict.mjs 文件一 文件二` 比对整张图。
 
 ## 快速开始
 
@@ -329,9 +377,13 @@ MCP 提供六个工具。只有宿主可登记授权元数据。收纳后保留 
 |---|---|
 | `MEMLEAN_EMBEDDING_URL`、`MEMLEAN_EMBEDDING_MODEL` | 向量服务的根地址和模型名，示例为 `text-embedding-3-small`。调用 `/v1/embeddings` |
 | `MEMLEAN_DECISION_URL`、`MEMLEAN_DECISION_MODEL` | 可选的推荐服务及模型名，通过 /v1/decisions 使用 `jev-latest`。清空地址即可停用推荐 |
-| `MEMLEAN_MODEL_KEY` | 两个服务共用的 Bearer 密钥。仅填入本地 `.env` |
+| `MEMLEAN_MODEL_KEY` | 向量和推荐服务共用的 Bearer 密钥。仅填入本地 `.env` |
+| `MEMLEAN_SYNTAX_URL`、`MEMLEAN_SYNTAX_MODEL` | 独立的可选语法服务，调用 `/v1/syntax`。不填 URL 即关闭。省略模型名由服务端选择 |
+| `MEMLEAN_SYNTAX_KEY` | 只用于语法服务的 Bearer 密钥，留空则不发送认证头 |
 | `MEMLEAN_EVAL_MODEL` | OpenCode 评测使用的模型标识，与检索和推荐模型分开 |
 
 网关地址可填根地址或以 `/v1` 结尾。修改配置后重启 MCP。缓存按服务、模型和维度隔离，首次切换会重新生成向量，原记忆保留。
+
+启用语法服务后，Predict 会把传入的 text 原句发送给配置的 [SyntaxN 兼容端点](../../DESIGN.md#可替换的语法服务)。每项最多 512 个字符。已有服务监听本机 8765 端口时，填 `MEMLEAN_SYNTAX_URL=http://127.0.0.1:8765`。模型名可留空，认证按端点要求填写。MemLean 仅发送 HTTP 请求，服务的安装、运行和升级独立管理。
 
 启用向量服务后，查询和待索引的记忆文本会发往配置的地址。Recall 只查关系时向量服务接收查询和关系名、别名及用法，跳过 Jev。Predict 找候选时还可能发送主宾名称、可选 text 和各关系近期的宾语名称。给出 text 且未选关系时，Jev 可读取原句、候选用法和提交的端点。批内相同文本复用向量，Jev 独立选择每一项。不会自动附带 Wiki 正文。普通记忆检索时 Jev 接收问题和候选。结构检索可推荐尚无真值依据的相关记录，主体检索只推荐该主体视角下可靠的候选。推荐概率不参与命题计算。

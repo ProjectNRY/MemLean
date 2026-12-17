@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { apply, definition, entity, oppositeScores, validate, relation, type Argument, type Proposition } from './index.js'
+import { apply, definition, entity, maxPropositionDepth, oppositeScores, validate, relation, type Argument, type Proposition } from './index.js'
 
 const schema = `
   CREATE TABLE IF NOT EXISTS entities (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, wiki TEXT);
@@ -149,13 +149,13 @@ export class Graph {
       return child.value
     }
     const atom = apply(relation(p.relation), [term(p.left), term(p.right)], p.confidence, p.negated)
-    if (size > 512 || depth > 30) throw RangeError('命题超出推演预算，请使用 Query.depth')
+    if (size > 512 || depth > maxPropositionDepth) throw RangeError('命题超出推演预算，请使用 Query.depth')
     const result = { value: atom, size, depth }
     this.nodes.set(id, result)
     return result
   }
 
-  get(id: number) { return this.build(id, 30).value }
+  get(id: number) { return this.build(id, maxPropositionDepth).value }
 
   clearCache() { this.nodes.clear() }
 

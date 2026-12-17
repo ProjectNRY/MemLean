@@ -20,6 +20,139 @@ const temp=t=>{
   return dir
 }
 
+test('optional syntax uses source offsets, preserves nesting, and never writes or overrides a draft',async t=>{
+  const names=['MEMLEAN_SYNTAX_URL','MEMLEAN_SYNTAX_KEY','MEMLEAN_SYNTAX_MODEL','MEMLEAN_MODEL_KEY',
+    'MEMLEAN_EMBEDDING_URL','MEMLEAN_DECISION_URL']
+  const env = names.map(k=>[k,process.env[k]])
+  t.after(()=>{for (const [k,v] of env) if (v===undefined) delete process.env[k]; else process.env[k]=v})
+  for (const k of names) delete process.env[k]
+  const m=new Memory(':memory:')
+  t.after(()=>m.close())
+  const text='Alice 的老师是医生。'
+  assert.deepEqual((await m.predict({text})).warnings,['syntax_disabled'])
+  const seen=[]
+  const server=createServer(async(req,res)=>{
+    let raw=''
+    for await (const c of req) raw+=c
+    const {model,input}=JSON.parse(raw)
+    seen.push({auth:req.headers.authorization,url:req.url,input,model})
+    const data=input.map((s,index)=>({index,clauses:s===text ?
+      [{subject:[0,9],predicate:[9,10],object:[10,12]}] : s==='甲说乙不来' ?
+      [{subject:[0,1],predicate:[1,2],object:[2,5],objectClause:1},
+        {subject:[2,3],predicatePhrase:[3,5],modifiers:[[3,4]],predicate:[4,5]}] : s==='🐱爱梨' ?
+      [{subject:[0,1],predicate:[1,2],object:[2,3]}] : s==='坏引用' ?
+      [{predicate:[0,1],object:[1,3],objectClause:0}] : s==='甲在周五来' ?
+      [{subject:[0,1],predicate:[4,5],time:[1,4],timeValue:[2,4]}] : [{predicate:[0,999]}]}))
+    res.end(JSON.stringify({data:data.reverse()}))
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>server.close())
+  process.env.MEMLEAN_SYNTAX_URL='http://127.0.0.1:'+server.address().port+'/v1'
+  process.env.MEMLEAN_SYNTAX_MODEL='other-parser'
+  process.env.MEMLEAN_MODEL_KEY='private-embedding-key'
+  const draft={text,subject:'Alice',relation:'职业是',object:'医生'}
+  const {results}=await m.predict({items:[{text},draft,{text:'甲说乙不来'},{text:'🐱爱梨'},
+    {text:'越界'},{text:'坏引用'},{subject:'乙',object:'人',relation:'类别'}]})
+  assert.deepEqual(seen,[{url:'/v1/syntax',model:'other-parser',auth:undefined,
+    input:[text,'甲说乙不来','🐱爱梨','越界','坏引用']}])
+  assert.equal(results[0].syntax[0].subject,'Alice 的老师')
+  assert.equal(results[0].status,'needs_review')
+  assert.equal(results[0].draft,undefined)
+  assert.equal(results[1].draft.args[0],'Alice')
+  assert.ok(results[1].warnings.includes('syntax_subject_mismatch'))
+  assert.equal(results[2].syntax.length,1)
+  assert.equal(results[2].syntax[0].object.subject,'乙')
+  assert.equal(results[2].syntax[0].object.predicatePhrase,'不来')
+  assert.deepEqual(results[2].syntax[0].object.modifiers,['不'])
+  assert.equal(results[3].syntax[0].subject,'🐱')
+  assert.deepEqual(results[4].warnings,['syntax_invalid'])
+  assert.deepEqual(results[5].warnings,['syntax_partial'])
+  assert.equal(results[5].syntax[0].object,'引用')
+  assert.equal(results[6].status,'ready')
+  process.env.MEMLEAN_SYNTAX_KEY='only-for-syntax'
+  const day = (await m.predict({text:'甲在周五来'})).syntax[0]
+  assert.equal(day.time,'在周五')
+  assert.equal(day.timeValue,'周五')
+  assert.equal(seen.at(-1).auth,'Bearer only-for-syntax')
+  await new Promise(resolve=>server.close(resolve))
+  const fallback=await m.predict(draft)
+  assert.deepEqual(fallback.warnings,['syntax_unavailable'])
+  assert.equal(fallback.draft.args[0],'Alice')
+  assert.deepEqual((await m.predict({text})).warnings,['syntax_unavailable'])
+  assert.deepEqual(m.query({}).records,[])
+  assert.throws(()=>m.remember({text}))
+})
+
+test('syntax preserves embedded subjects, objects and coordinated quotations and isolates broken links',async t=>{
+  const m=new Memory(':memory:')
+  const old=process.env.MEMLEAN_SYNTAX_URL
+  t.after(()=>{
+    m.close()
+    if (old===undefined) delete process.env.MEMLEAN_SYNTAX_URL
+    else process.env.MEMLEAN_SYNTAX_URL=old
+  })
+  const nested=[
+    {subject:[0,1],predicate:[1,2],object:[2,9],objectClause:1},
+    {subject:[2,5],subjectClause:2,predicate:[5,6],object:[6,9],objectClause:3},
+    {subject:[2,3],predicate:[3,4],object:[4,5],suggestedRelation:'冒充的建议',negated:true},
+    {subject:[6,7],predicate:[7,8],object:[8,9]},
+  ]
+  const list=[
+    {subject:[0,1],predicate:[1,2],object:[2,9],objectClause:[1,2],coordinated:true},
+    nested[2],nested[3],
+  ]
+  let rows=[nested,list]
+  const server=createServer((req,res)=>{
+    req.resume()
+    res.end(JSON.stringify({data:rows.map((clauses,index)=>({index,clauses}))}))
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>server.close())
+  process.env.MEMLEAN_SYNTAX_URL='http://127.0.0.1:'+server.address().port
+  const text='甲说乙买书使丙退票'
+  const quote='甲说乙买书，丙退票'
+  const contexts=[]
+  m.predictOne=async v=>{
+    contexts.push(v.text)
+    return {status:'suggested',predicate:{relation:'本地候选'},warnings:[]}
+  }
+  const {results:[a,b]}=await m.predict({items:[{text},{text:quote}]})
+  assert.equal(a.syntax.length,1)
+  const inner=a.syntax[0].object
+  assert.equal(inner.predicate,'使')
+  assert.equal(inner.subject.subject,'乙')
+  assert.equal(inner.subject.object,'书')
+  assert.equal(inner.object.object,'票')
+  assert.equal(inner.subject.negated,undefined)
+  assert.equal(inner.subject.suggestedRelation,'本地候选')
+  assert.equal(inner.suggestedRelation,undefined)
+  assert.equal(b.syntax.length,1)
+  assert.deepEqual(b.syntax[0].object.map(c=>c.subject),['乙','丙'])
+  assert.deepEqual(contexts.sort(),['乙买书','乙买书','丙退票','丙退票'].sort())
+  contexts.length=0
+  // Removing the invalid third row must not shift the right-hand reference.
+  rows=[[nested[0],nested[1],{predicate:[1,45]},nested[3]]]
+  const partial=await m.predict({text})
+  assert.deepEqual(partial.warnings,['syntax_partial'])
+  assert.equal(partial.syntax[0].object.subject,'乙买书')
+  assert.equal(partial.syntax[0].object.object.subject,'丙')
+  for (const bad of [0,1,3,4,'2',[2,2],[2,9],[]]) {
+    rows=[[nested[0],{...nested[1],subjectClause:bad},nested[2],nested[3]]]
+    const hint=await m.predict({text})
+    assert.deepEqual(hint.warnings,['syntax_partial'])
+    assert.equal(hint.syntax[0].object.subject,'乙买书')
+    assert.equal(hint.syntax[0].object.object.subject,'丙')
+  }
+  rows=[[{...list[0],objectClause:[1,8]},list[1],list[2]]]
+  const broken=await m.predict({text:quote})
+  assert.equal(broken.syntax[0].object,'乙买书，丙退票')
+  assert.deepEqual(broken.warnings,['syntax_partial'])
+  assert.deepEqual(contexts,[])
+  assert.deepEqual(m.query({}).records,[])
+})
+
 test('the agent names the whole referent, while an open trait and its degree are constructed by Lean',async()=>{
   const m=new Memory(':memory:')
   try {

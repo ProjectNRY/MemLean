@@ -14,14 +14,14 @@ export function embedQuery(query: string) {
   return embed([query])
 }
 
-async function post(base: string | undefined, path: string, body: object) {
+export async function post(base: string | undefined, path: string, body: object,
+  key = process.env.MEMLEAN_MODEL_KEY, timeout = 20000) {
   if (!base) throw new Error(`缺少 ${path} 的模型地址，请检查 .env`)
-  const key = process.env.MEMLEAN_MODEL_KEY
   const url = new URL(base)
   const prefix = url.pathname.replace(/\/+$/, '')
   url.pathname = prefix + (prefix.endsWith('/v1') && path.startsWith('/v1/') ? path.slice(3) : path)
   const response = await fetch(url, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
     headers: {
       'Content-Type': 'application/json',
       ...(key ? { Authorization: 'Bearer ' + key } : {}),
