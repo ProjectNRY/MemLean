@@ -24,6 +24,57 @@ const attachment = [
   [row(12,'年龄','小林','二十岁'),row(13,'曾说过','陈梨',ref(12))],
 ]
 
+// Keep the old answer keys above for archived runs. New runs use neutral
+// predicates, explicit temporal descriptions and the submitted roots.
+const p = (relation,...args) => ({relation,args,confidence:1})
+const job = who => p('职业',who,'医生')
+const age = who => p('年龄',who,'二十岁')
+const at = (body,t) => p('时间',body,t)
+const past = body => at(body,'曾经')
+const say = (who,body) => p('说',who,body)
+const believe = (who,body) => p('认为',who,body)
+const doctor = job('Alice')
+const speech = say('Bob',doctor)
+const date = '2024年5月1日'
+const atomic = {
+  endpoints: [
+    job('Alice 的老师'),p('职业','宋华的导师','工程师'),at(age('唐宁'),date),age('小林'),
+    p('程度',p('特征','Alice','缜密'),'很'),p('装订','乔安','手稿'),p('公证','陈梨','合同'),
+    past(say('陈梨',job('唐宁的老师'))),
+  ],
+  attachment: [
+    {...believe('Alice',job('Bob')),negated:true}, believe('Alice',{...job('Bob'),negated:true}),
+    at(say('陈梨',age('唐宁')),date), past(say('陈梨',at(age('唐宁'),date))),
+    past(say('陈梨',p('公证','唐宁','合同'))),past(say('陈梨',age('小林'))),
+  ],
+  qualifiers: [
+    speech,past(speech),p('进程',speech,'进行中'),say('Bob',past(doctor)),
+    at(speech,'2031年5月1日'),say('Bob',at(doctor,'2026年5月1日')),
+    past(believe('Bob',doctor)),believe('Bob',past(doctor)),
+  ],
+}
+
+function closure(roots) {
+  const graph=[]
+  function visit(node) {
+    if (graph.some(r=>isDeepStrictEqual(r,node))) return
+    for (const arg of node.args) if (typeof arg!=='string') visit(arg)
+    graph.push(node)
+  }
+  roots.forEach(visit)
+  return graph
+}
+
+function compare(wanted,actual) {
+  const extra=[...actual], missing=[]
+  for (const [i,value] of wanted.entries()) {
+    const index=extra.findIndex(r=>isDeepStrictEqual(r,value))
+    if (index<0) missing.push(i+1)
+    else extra.splice(index,1)
+  }
+  return {missing,extra,exact:!missing.length && !extra.length}
+}
+
 // In a common database the agent can reorder independent writes. Resolve
 // every address, then consume each row once, including quoted inner rows.
 function expand(rows, graph=rows) {
@@ -40,7 +91,7 @@ function expand(rows, graph=rows) {
 
 for (const path of process.argv.slice(2)) {
   const [run,...cases] = readFileSync(path,'utf8').trim().split('\n').map(s=>JSON.parse(s))
-  const together = ['batch','separate','together','endpoints','attachment'].includes(run.group)
+  const together = ['batch','separate','together','endpoints','attachment','qualifiers'].includes(run.group)
   if ((!together && !['pre','predict','direct'].includes(run.group)) || run.cases !== (together ? 1 : expected.length) ||
       cases.length !== run.cases || cases.some((c,i)=>c.index !== i || c.group !== run.group))
     throw Error('Unexpected evaluation set in ' + path)
@@ -49,7 +100,23 @@ for (const path of process.argv.slice(2)) {
   const calls = [...advice,...remember]
   const counts = {path,[run.group==='pre'?'pre':'predict']:advice.length,remember:remember.length,total:calls.length,
     errors:calls.filter(e=>e.status!=='completed').length}
-  if (together) {
+  if (run.vocabulary==='atomic') {
+    const goals=atomic[run.group] ?? atomic.endpoints
+    const results=cases.map(c=>{
+      const rows=c.rows ?? [], graph=expand(rows)
+      const roots=(c.calls ?? []).flatMap(call=>call.roots ?? []).map(id=>
+        graph[rows.findIndex(row=>row.id===id)] ?? null)
+      const wanted=together ? goals : [goals[c.index]]
+      const submitted=compare(wanted,roots)
+      const stored=compare(closure(wanted),graph)
+      const exact=c.nextAfterId===null && stored.exact && submitted.exact
+      const firstWrite=exact && c.calls?.length===1 && c.calls[0].status==='completed'
+      return {exact,firstWrite,rows:rows.length,matched:wanted.length-submitted.missing.length,
+        ...(!exact && {submitted,stored})}
+    })
+    console.log(JSON.stringify({...counts, ...(together ? results[0] :
+      {cases:results.length,exact:results.filter(r=>r.exact).length,mismatches:results.flatMap((r,i)=>r.exact?[]:[i+1])})}))
+  } else if (together) {
     const [trial] = cases
     const extra=expand(trial.rows??[])
     const graphs = run.group==='attachment' ? attachment : expected

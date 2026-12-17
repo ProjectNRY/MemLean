@@ -2,23 +2,33 @@ import MemLean.Core.BaseLib.Logic
 
 namespace MemLean.Core.BaseLib.Qualification
 
+/-- The dimension is part of the restriction. A calendar label used as a
+    condition does not identify a time, even if the labels happen to match. -/
+structure Guard where
+  relation : Relation
+  value : Term
+  deriving DecidableEq
+
+def Guard.temporal (g : Guard) : Bool :=
+  (define g.relation).qualifier? == some .time
+
 /-- Only a positive outer qualifier opens a scope. A quotation, negation
     or explicit bridge between two named scopes keeps its own structure. -/
-def split? : Proposition → Option (Proposition × Term)
+def split? : Proposition → Option (Proposition × Guard)
   | .triple (.proposition p) r t _ false =>
-    if (define r).meaning == .qualifies then some (p, t) else none
+    if (define r).opensScope then some (p, ⟨r, t⟩) else none
   | _ => none
 
-private def peel : Proposition → Proposition × List Term
+private def peel : Proposition → Proposition × List Guard
   | p@(.triple (.proposition a) r t _ false) =>
-    if (define r).meaning == .qualifies then
+    if (define r).opensScope then
       let (body, ts) := peel a
-      (body, t :: ts)
+      (body, ⟨r, t⟩ :: ts)
     else (p, [])
   | p => (p, [])
 
-private def under (p : Proposition) (scope : List Term) :=
-  scope.foldr (fun t x => appliesTo x t) p
+private def under (p : Proposition) (scope : List Guard) :=
+  scope.foldr (fun g x => .triple (.proposition x) g.relation g.value) p
 
 private def factors : Term → List Term
   | t@(.proposition (.triple (.proposition a) r (.proposition b) _ false)) =>
@@ -55,16 +65,21 @@ structure Instance where
   otherInput : Option Proposition := none
   ambiguousScore : Bool := false
 
-private def localRules (ps : List Proposition) (scope : List Term) : List Instance := Id.run do
-  let terms := scope.flatMap factors
+private def localRules (ps : List Proposition) (scope : List Guard) : List Instance := Id.run do
+  let times := scope.filter Guard.temporal
+  let terms := scope.flatMap fun g => if g.temporal then [] else factors g.value
   if disjoint ps terms then return []
   let lift := fun p => under p scope
   let mut out := #[]
   for (original, i) in ps.zipIdx do
     let (p, guards) := peel original
-    unless guards.all (covers terms) do continue
+    let timed := guards.any Guard.temporal
+    -- Never exchange the order or reference of nested time descriptions.
+    -- A temporal statement is available only at the stated scope.
+    if timed && guards != scope then continue
+    unless guards.all (fun g => g.temporal || covers terms g.value) do continue
     let add := fun q => { statement := q, source := some i : Instance }
-    if !guards.isEmpty && guards != scope then
+    if times.isEmpty && !guards.isEmpty && guards != scope then
       out := out.push (add ((lift p).withScore original.score))
     let .triple (.proposition a) r (.proposition b) c false := p | continue
     let kind := (define r).meaning
@@ -79,8 +94,12 @@ private def localRules (ps : List Proposition) (scope : List Term) : List Instan
       c != Confidence.one && original.score != Confidence.one
     let rule := fun input =>
       { add ((link input "蕴含" (lift y)).withScore score) with ambiguousScore := ambiguous }
-    out := out.push { rule (lift x) with otherInput := some (lift x.flip) }
-    if !guards.isEmpty then out := out.push (rule x)
+    -- Two "at some past time" claims need not share a witness. Carry one
+    -- temporal restriction through a general implication, or use a timed
+    -- implication with an unrestricted premise. Never align two occurrences
+    -- by their spelling or invent a time when neither input supplies one.
+    if !timed then out := out.push { rule (lift x) with otherInput := some (lift x.flip) }
+    if !guards.isEmpty && (times.isEmpty || timed) then out := out.push (rule x)
   return out.toList
 
 private def branches (ps : List Proposition) (p : Proposition) : Term → List Instance
@@ -91,8 +110,8 @@ private def branches (ps : List Proposition) (p : Proposition) : Term → List I
       let both := link (appliesTo p left) "且" (appliesTo p right)
       branches ps p left ++ branches ps p right ++
         [{ statement := link both "蕴含" (appliesTo p t), source := none }]
-    else localRules ps [t]
-  | t => localRules ps [t]
+    else localRules ps [⟨⟨"限定"⟩, t⟩]
+  | t => localRules ps [⟨⟨"限定"⟩, t⟩]
 
 /-- Instantiate only the requested scope. No specialization concludes an
     unqualified fact. Entity guards can be stacked with repeated qualifiers. -/
@@ -101,7 +120,7 @@ def instances (ps : List Proposition) (goal : Proposition) : List Instance :=
     | .triple s r o c _ => Proposition.triple s r o c
   match peel positive with
   | (_, []) => []
-  | (p, [t]) => branches ps p t
+  | (p, [g]) => if g.temporal then localRules ps [g] else branches ps p g.value
   | (_, ts) => localRules ps ts
 
 def expand (ps : List Proposition) (goal : Proposition) :=
@@ -113,7 +132,7 @@ def hypotheses (ps : List Proposition) (goal : Proposition) :=
 /-- Scope propagation never supplies an extra premise for an unqualified
     target, even when some of the selected premises carry qualifications. -/
 theorem unqualified (ps : List Proposition) (s t : Term) (r : Relation)
-    (c : Confidence) (n : Bool) (h : (define r).meaning ≠ .qualifies) :
+    (c : Confidence) (n : Bool) (h : (define r).opensScope = false) :
     hypotheses ps (.triple s r t c n) = ps.map logical := by
   cases s <;> simp [hypotheses, expand, instances, peel, h]
 

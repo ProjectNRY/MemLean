@@ -7,10 +7,10 @@ import { adjective, apply, bind, bindRelation, check, entity, quantify, readOpin
   type Prior, type Proposition } from './index.js'
 import { activeIds, authorize, describeGrant, encounter, grant, ledger, manage } from './lifecycle.js'
 import { attachOriginal, provenance, recordSource, source, wikiText } from './provenance.js'
-import { Relations, information } from './relations.js'
+import { Relations, accepts, information } from './relations.js'
 import { Beliefs, evaluate, key, mapEvidence, sharedEvidence, type Entry } from './beliefs.js'
 import { choose } from './models.js'
-import { nestClauses, syntaxHints, type SyntaxHint } from './syntax.js'
+import { clauseHints, nestClauses, type SyntaxHint } from './syntax.js'
 import { cognize, review, reviewer, savedBelief } from './cognize.js'
 import { isAssociation, isAttitude } from './associations.js'
 import { Graph, initialize, relationFilter, type Term } from './storage.js'
@@ -36,7 +36,7 @@ const pair = <T extends z.ZodType>(t: T) => z.array(t).length(2,'args 只填 [�
 type Ref = z.infer<typeof reference>
 type TermInput = string | Ref | Inline
 type Inline = z.infer<z.ZodObject<typeof fields>> & { args: [TermInput, TermInput] }
-// Only the outer statement accepts agent, when or source. A quotation is
+// Only the outer statement accepts agent, antecedent or source. A quotation is
 // always another triple, including when it occurs in subject position.
 const quoted: z.ZodType<Inline> = z.lazy(() => literal)
 const literal = z.strictObject({
@@ -50,9 +50,9 @@ const direct = z.strictObject({
 })
 const original = z.strictObject({name, wiki:wikiText})
 const statement = literal.extend({
-  source: source.optional().describe('仅有明确发言事件时给内容 P 填写。自动生成“谁曾说过 P”，同一次发言勿重复包裹'),
+  source: source.optional().describe('仅有明确发言事件时给内容 P 填写。生成 (谁,说,P) 和发生在该事件的关联，勿重复包裹或推测时态'),
   original: original.optional().describe('已知原文实体名和逐字正文，直接关联根命题'),
-  when: target.optional().describe('仅作条件命题的简写 A 蕴含 本句。日期或时段请写 (完整命题,限定,时点)'),
+  antecedent: target.optional().describe('仅为蕴含规则指定前件 A，生成 (A,蕴含,本句)。日期或时段请写 (完整命题,时间,时点)'),
   agent: reviewer.optional().describe('简写会额外加一层“认为”。单纯记内容、已有显式态度时省略'),
 })
 const trait = direct.extend({original:original.optional()})
@@ -68,8 +68,7 @@ const batchLiteral = z.strictObject({...fields, args:pair(z.union([name,referenc
 const itemKey = name.optional().describe('可选批内名称，供后面的 {"local":"名称"} 引用')
 const batchStatement = statement.extend({
   ...batchLiteral.shape,
-  when:z.union([reference,local,batchLiteral],{error:'when 只接受条件命题。时间请写 {"relation":"限定","args":[原命题,"日期"]}'})
-    .optional().describe('仅表示条件命题，日期请用限定'),
+  antecedent:z.union([reference,local,batchLiteral]).optional().describe('仅用于蕴含规则的前件 A，生成 (A,蕴含,本句)'),
   key:itemKey,
 })
 const batchTrait = trait.extend({key:itemKey})
@@ -149,6 +148,28 @@ const slot=(a:Argument) => a.kind === 'Entity' ? 'Entity' as const : 'Propositio
 type Input = z.infer<typeof statement>
 type Finding = NonNullable<ReturnType<typeof encounter>>
 const message = (error: unknown) => error instanceof Error ? error.message : String(error)
+
+// Advice belongs to MemLean. The parser can only point to source spans.
+// A date stays on the clause it describes, including in the subject of
+// another statement. Never infer tense from an absent modifier.
+function adviseClauses(book: Relations, hint?: SyntaxHint) {
+  if (!hint?.syntax || hint.warning) return hint?.syntax
+  const time = book.get('时间')
+  return hint.syntax.map(c => {
+    const value = c.timeValue ?? c.time ?? c.modifiers?.find(s=>time.suggestedValues?.includes(s))
+    const result = value ? {...c, suggestedQualifiers:[{relation:time.id,value}]} : c
+    if (!c.predicate || !c.subject || !c.object || c.coordinated || c.extra?.length) return result
+    // Only exact declared names with the required endpoint sorts are
+    // eligible for a parent. Never classify a nested clause as an entity.
+    const d = book.get(c.predicate)
+    const subject = c.subjectClause === undefined ? 'Entity' : 'Proposition'
+    const object = c.objectClause === undefined ? 'Entity' : 'Proposition'
+    if (d.source==='local') return result
+    if (!accepts(d,subject,object)) return {...result,expectedArgs:[d.subject,d.object]}
+    if (subject==='Entity' && object==='Entity') return result
+    return {...result,suggestedRelation:d.id,usage:d.gloss}
+  })
+}
 
 export class Memory {
   private readonly db: DatabaseSync
@@ -463,6 +484,12 @@ export class Memory {
     return Array.from(names)
   }
 
+  private syntaxRequest(v: z.infer<typeof predictionRequest>) {
+    if (!v.text || 'subject' in v) return {text:v.text ?? ''}
+    const book=this.relations(v.agent)
+    return {text:v.text, expectsClause:(word:string, side:'subject'|'object')=>book.get(word)[side]==='Proposition'}
+  }
+
   /** No writes, including findings, cache entries and entity allocations. */
   predict(input: {items:z.input<typeof predictionItem>[]}): ReturnType<Memory['predictMany']>
   predict(input: z.input<typeof predictionRequest>): ReturnType<Memory['predictItem']>
@@ -471,8 +498,9 @@ export class Memory {
     this.sync()
     const v=predict.parse(input)
     if (v.items) return this.predictMany(v.items)
-    const hint = v.text ? (await syntaxHints([v.text])).get(v.text) : undefined
-    return this.predictItem(predictionRequest.parse(v), hint, predictionEmbeddings())
+    const item = predictionRequest.parse(v)
+    const [hint] = await clauseHints([this.syntaxRequest(item)])
+    return this.predictItem(item, hint, predictionEmbeddings())
   }
 
   protected async predictMany(items: z.infer<typeof predictionItem>[]) {
@@ -481,11 +509,11 @@ export class Memory {
     // Bound concurrent model work without imposing a limit on input length.
     for (let i=0; i<items.length; i+=8) {
       const batch = items.slice(i,i+8).map(v=>predictionRequest.safeParse(v))
-      const hints = await syntaxHints(batch.flatMap(r=>r.success && r.data.text ? [r.data.text] : []))
-      const group=await Promise.allSettled(batch.map(async parsed=>{
+      const hints = await clauseHints(batch.map(r=>r.success ? this.syntaxRequest(r.data) : {text:''}))
+      const group=await Promise.allSettled(batch.map(async (parsed,i)=>{
         if (!parsed.success) throw Error(parsed.error.issues[0].message)
         const v = parsed.data
-        return this.predictItem(v,v.text ? hints.get(v.text) : undefined,encode)
+        return this.predictItem(v,hints[i],encode)
       }))
       for (const row of group) {
         if (row.status==='rejected') {
@@ -503,7 +531,7 @@ export class Memory {
 
   protected async predictItem(v: z.infer<typeof predictionRequest>, hint: SyntaxHint | undefined,
     encode: ReturnType<typeof predictionEmbeddings>) {
-    const syntax = hint?.syntax
+    const syntax = adviseClauses(this.relations(v.agent), hint)
     if ('subject' in v) {
       const result = await this.predictOne(v,encode)
       if (hint?.warning) result.warnings.push(hint.warning)
@@ -528,7 +556,8 @@ export class Memory {
     // relation for its endpoints, never a write-ready assertion per verb.
     const clauses = []
     for (const [index,c] of syntax.entries()) {
-      if (hint?.warning || !c.subject || !c.object || c.subjectClause !== undefined ||
+      if ('expectedArgs' in c) warnings.add('syntax_endpoint_type_mismatch')
+      if (hint?.warning || 'expectedArgs' in c || !c.subject || !c.object || c.subjectClause !== undefined ||
           c.objectClause !== undefined || c.coordinated || c.extra?.length) {
         clauses.push(c)
         continue
@@ -619,13 +648,13 @@ export class Memory {
     try {
       this.sync()
       const locals = new Map<string,number>()
-      const result = request.items ? {results:request.items.map((item,index) => {
+      const result = this.graph.recording(() => request.items ? {results:request.items.map((item,index) => {
         try {
           return this.write(item,locals)
         } catch (error) {
           throw Error(`items[${index}] 写入失败，已回滚整批。 ${message(error)}`,{cause:error})
         }
-      })} : this.write(writeItem.parse(request),locals)
+      })} : this.write(writeItem.parse(request),locals))
       this.db.exec('COMMIT')
       return result
     } catch (error) {
@@ -664,13 +693,13 @@ export class Memory {
       if ('ref' in v) return typeof v.ref === 'number'
         ? this.graph.row(v.ref).id : this.graph.intern(this.lib(v.ref, parsed.agent).value)
       const [l, r] = v.args.map(t => typeof t === 'string' ? t : put(t))
-      return this.graph.put(l, standard(v.relation,l,r), r, v.negated, v.confidence).id
+      return this.graph.put(l, standard(v.relation,l,r), r, v.negated, v.confidence, 'nested').id
     }
     let [l, r]: Term[] = parsed.args.map(t => typeof t === 'string' ? t : put(t))
     let predicate = standard(parsed.relation,l,r), sign = parsed.negated, c = parsed.confidence ?? 1
-    if (parsed.when) {
-      const left = put(parsed.when)
-      r = this.graph.put(l, predicate, r, sign).id
+    if (parsed.antecedent) {
+      const left = put(parsed.antecedent)
+      r = this.graph.put(l, predicate, r, sign, 1, 'nested').id
       l = left
       predicate = '蕴含'
       sign = false
@@ -679,7 +708,7 @@ export class Memory {
       const rule = !sign && ['implies','requires'].includes(definition(predicate).meaning)
       // A rule carries its conditional probability. Otherwise c belongs
       // to the outer opinion, with the quoted content at unit weight.
-      r = this.graph.put(l, predicate, r, sign, rule ? c : 1).id
+      r = this.graph.put(l, predicate, r, sign, rule ? c : 1, 'nested').id
       l = parsed.agent
       predicate = '认为'
       sign = false
@@ -837,7 +866,7 @@ export class Memory {
       if (duplicates.some(d => d.removed)) this.invalidate()
       const groups = [...this.catalog.refresh(this.graph).groups.values()].filter(g => !isAssociation(g))
       const changed = changes.some(r => r.state === 'active' || r.state === 'spilled')
-      const result = review(graph, groups, input, beliefs, describe, ordinary, changed)
+      const result = graph.recording(() => review(graph, groups, input, beliefs, describe, ordinary, changed))
       const publish = input.exportLibrary || input.exportInputs || input.adopt?.length || changed ||
         result.proofChanges.length || result.adopted
       const published = publish ? writeModule(graph, beliefs, reviewer, input.exportInputs, this.programs.get(reviewer)) : undefined

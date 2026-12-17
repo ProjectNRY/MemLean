@@ -14,6 +14,8 @@ const schema = `
     object_prop INTEGER REFERENCES propositions(id) CHECK(object_prop < id),
     negated INTEGER NOT NULL CHECK(negated IN (0,1)),
     confidence REAL NOT NULL DEFAULT 1 CHECK(confidence BETWEEN 0 AND 1),
+    created_at_ms INTEGER NOT NULL,
+    recorded_at_ms INTEGER,
     CHECK((subject_entity IS NULL) <> (subject_prop IS NULL)),
     CHECK((object_entity IS NULL) <> (object_prop IS NULL))
   );
@@ -68,10 +70,10 @@ const schema = `
 export function initialize(db: DatabaseSync) {
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON')
   const version = db.prepare('PRAGMA user_version').get()!.user_version
-  if (version !== 6 && (version !== 0 || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()))
+  if (version !== 7 && (version !== 0 || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()))
     throw Error('数据库格式不匹配，请为本开发版指定新的 MEMLEAN_DB')
   db.exec('PRAGMA journal_mode = WAL')
-  if (version === 0) db.exec('BEGIN IMMEDIATE;' + schema + 'PRAGMA user_version = 6; COMMIT')
+  if (version === 0) db.exec('BEGIN IMMEDIATE;' + schema + 'PRAGMA user_version = 7; COMMIT')
 }
 
 export function digest(key: string) {
@@ -87,13 +89,17 @@ export function relationFilter(name: string) {
   return { names, sql: aliases.length ? 'IN (' + names.map(() => '?').join(',') + ')' : '= ?' }
 }
 
-type Stored = { id: number; left: Term; relation: string; right: Term; negated: boolean; confidence: number }
+type Stored = {
+  id: number; left: Term; relation: string; right: Term; negated: boolean; confidence: number
+  createdAtMs: number; recordedAtMs: number | null
+}
 export type Counts = { E: number; P: number; R: number }
 type Result = { value: Proposition; depth: number; size: number }
 
 export class Graph {
   private readonly read
   private readonly nodes = new Map<number, Result>()
+  private writeTime?: number
   constructor(readonly db: DatabaseSync) {
     this.read = db.prepare(`SELECT p.*, s.name AS subject, o.name AS object
       FROM propositions p LEFT JOIN entities s ON s.id = p.subject_entity
@@ -105,7 +111,15 @@ export class Graph {
     if (!p) throw Error('命题 #' + id + ' 不存在')
     return { id, relation: definition(String(p.relation_id)).id, negated: Boolean(p.negated),
       left: (p.subject ?? p.subject_prop) as Term, right: (p.object ?? p.object_prop) as Term,
-      confidence: Number(p.confidence) }
+      confidence: Number(p.confidence), createdAtMs:Number(p.created_at_ms), recordedAtMs:p.recorded_at_ms as number|null }
+  }
+
+  // One host timestamp for a synchronous write, including its subexpressions
+  // and provenance. It never becomes the valid time of a proposition.
+  recording<T>(write:()=>T): T {
+    const previous = this.writeTime
+    this.writeTime ??= Date.now()
+    try { return write() } finally { this.writeTime = previous }
   }
 
   // Query follows the two positions independently. A reference at the cut
@@ -113,24 +127,24 @@ export class Graph {
   expand(id: number, depth: number) {
     let budget = 1024
     const counts: Counts = { E: 0, P: 0, R: 0 }
-    const visit = (node: number, d: number): object => {
+    const visit = (p: Stored, d: number): object => {
       if (--budget < 0) throw RangeError('展开超过 1024 个关系，请降低 depth 后按 ref 继续')
-      const p = this.row(node)
       counts.R++
       const term = (t: Term): string | object => {
         if (typeof t === 'string') {
           counts.E++
           return t
         }
-        if (d > 0) return visit(t, d - 1)
+        if (d > 0) return visit(this.row(t), d - 1)
         counts.P++
         return { ref: t }
       }
       return { relation: p.relation, args: [term(p.left), term(p.right)],
         ...(p.negated && { negated: true }), confidence: p.confidence }
     }
-    const expression = visit(id, depth)
-    return { id, ...expression, counts }
+    const root = this.row(id)
+    const expression = visit(root, depth)
+    return { id, ...expression, counts, createdAtMs:root.createdAtMs, recordedAtMs:root.recordedAtMs }
   }
 
   // Native requests use a bounded tree. Truncation is only allowed for
@@ -206,7 +220,7 @@ export class Graph {
           AND ifnull(c.object_entity,0)=ifnull(p.object_entity,0)
           AND ifnull(c.object_prop,0)=ifnull(p.object_prop,0)
         JOIN propositions a ON a.object_prop=c.id AND a.subject_entity=(SELECT id FROM entities WHERE name=?)
-        WHERE p.id=? AND a.negated=0`)
+        WHERE p.id=? AND a.negated=0 AND a.recorded_at_ms IS NOT NULL`)
       reads.set(sql, read)
       for (const row of read.iterate(...names, reviewer, id)) ids.add(Number(row.id))
     }
@@ -245,14 +259,16 @@ export class Graph {
     const { sql, names } = relationFilter(predicate)
     const where = `relation_id ${sql} AND ifnull(subject_entity,0) = ? AND ifnull(subject_prop,0) = ?
       AND ifnull(object_entity,0) = ? AND ifnull(object_prop,0) = ?`
-    const rows = this.db.prepare('SELECT id,negated,confidence FROM propositions WHERE ' + where)
+    const rows = this.db.prepare('SELECT id,negated,confidence,created_at_ms,recorded_at_ms FROM propositions WHERE ' + where)
       .all(...names, se ?? 0, sp ?? 0, oe ?? 0, op ?? 0)
     const sign = Number(negated)
     const same = rows.find(r => r.negated === sign && r.confidence === score)
     const warnings: string[] = []
     if (same) warnings.push('duplicate')
-    if (rows.some(r => r.negated === sign && r.confidence !== score)) warnings.push('different_confidence')
-    const opposite = rows.filter(r => r.negated !== sign)
+    // A subexpression can be reused by identity. Its other versions may
+    // occur only in a quotation, temporal restriction or hypothetical.
+    if (rows.some(r => r.recorded_at_ms !== null && r.negated === sign && r.confidence !== score)) warnings.push('different_confidence')
+    const opposite = rows.filter(r => r.recorded_at_ms !== null && r.negated !== sign)
     const kinds = oppositeScores(predicate, score, opposite.map(r => Number(r.confidence)))
     if (!same && kinds.includes('duplicate')) warnings.push('duplicate')
     if (kinds.includes('probability_conflict')) warnings.push('conflict')
@@ -261,23 +277,35 @@ export class Graph {
     return {same,warnings}
   }
 
-  put(left: Term, predicate: string, right: Term, negated = false, score = 1) {
+  // A link submitted independently can document an occurrence. The same
+  // link inside a plan is only a subexpression. Neither timestamp is part
+  // of identity, confidence, or admission to any library.
+  put(left: Term, predicate: string, right: Term, negated = false, score = 1, mode: 'root' | 'nested' = 'root') {
     predicate = validate(predicate, typeof left === 'number' ? 'Proposition' : 'Entity',
       typeof right === 'number' ? 'Proposition' : 'Entity')
     // Endpoint roles are declared in BaseLib. Intern the ordinary category
     // triple once even if several statements refer to the same event or text.
     const category = definition(predicate).objectCategory
-    if (category && typeof right === 'string') this.put(right, '类别', category)
+    if (category && typeof right === 'string') this.put(right, '类别', category, false, 1, mode)
     const [se, sp] = this.endpoint(left)
     const [oe, op] = this.endpoint(right)
     const {same,warnings} = this.compare(se,sp,oe,op,predicate,negated,score)
     const sign = Number(negated)
-    if (same) return { id: Number(same.id), stored: false, warnings }
+    const now = this.writeTime ?? Date.now()
+    const recordedAtMs = mode === 'root' ? now : null
+    if (same) {
+      const promoted = same.recorded_at_ms === null && mode === 'root'
+      if (promoted)
+        this.db.prepare('UPDATE propositions SET recorded_at_ms=? WHERE id=? AND recorded_at_ms IS NULL').run(now,same.id)
+      return { id: Number(same.id), stored: false, warnings, ...(promoted && {firstStandalone:true}),
+        createdAtMs:Number(same.created_at_ms),
+        recordedAtMs:same.recorded_at_ms === null ? recordedAtMs : Number(same.recorded_at_ms) }
+    }
     this.db.prepare('INSERT OR IGNORE INTO relations VALUES (?)').run(predicate)
     const insert = this.db.prepare(`INSERT INTO propositions
-      (subject_entity,subject_prop,relation_id,object_entity,object_prop,negated,confidence)
-      VALUES (?,?,?,?,?,?,?)`).run(se, sp, predicate, oe, op, sign, score)
-    return { id: Number(insert.lastInsertRowid), stored: true, warnings }
+      (subject_entity,subject_prop,relation_id,object_entity,object_prop,negated,confidence,created_at_ms,recorded_at_ms)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(se, sp, predicate, oe, op, sign, score, now, recordedAtMs)
+    return { id: Number(insert.lastInsertRowid), stored: true, warnings, createdAtMs:now, recordedAtMs }
   }
 
   // Compare direct opinions about the same body without expanding the quotation.
@@ -293,7 +321,7 @@ export class Graph {
         AND ifnull(c.object_entity,0)=ifnull(p.object_entity,0)
         AND ifnull(c.object_prop,0)=ifnull(p.object_prop,0)
       CROSS JOIN propositions a ON a.object_prop=c.id AND a.subject_entity=mine.subject_entity
-      WHERE mine.id=? AND a.negated=0 AND a.id<>mine.id AND NOT EXISTS (
+      WHERE mine.id=? AND a.negated=0 AND a.recorded_at_ms IS NOT NULL AND a.id<>mine.id AND NOT EXISTS (
         SELECT 1 FROM endorsements h WHERE h.opinion=a.id AND h.state='superseded'
       )`).all(...names, id)
     const oppose = definition(predicate).meaning === 'opposes'
@@ -312,6 +340,6 @@ export class Graph {
 
   intern(p: Proposition): number {
     const term = (a: Argument) => a.kind === 'Entity' ? a.id : this.intern(a)
-    return this.put(term(p.args[0]), p.relation.id, term(p.args[1]), p.negated, p.confidence).id
+    return this.put(term(p.args[0]), p.relation.id, term(p.args[1]), p.negated, p.confidence, 'nested').id
   }
 }

@@ -16,7 +16,12 @@ export type Proposition = {
 }
 
 export type Slot = 'Entity' | 'Proposition' | 'Either'
-export type Definition = { id: string; aliases: readonly string[]; subject: Slot; object: Slot; objectCategory?: string; meaning: string; gloss: string }
+export type Definition = {
+  id: string; aliases: readonly string[]; subject: Slot; object: Slot
+  objectCategory?: string; meaning: string; gloss: string
+  qualifier?: 'scope' | 'time' | 'detail'
+  suggestedValues?: readonly string[]
+}
 const definitions = new Map<string, Readonly<Definition>>()
 let entries: readonly Readonly<Definition>[] | undefined
 
@@ -24,6 +29,7 @@ function cacheDefinition(d: Definition) {
   const known = definitions.get(d.id)
   if (known) return known
   Object.freeze(d.aliases)
+  if (d.suggestedValues) Object.freeze(d.suggestedValues)
   definitions.set(d.id, Object.freeze(d))
   for (const alias of d.aliases) definitions.set(alias, d)
   return d

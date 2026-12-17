@@ -40,11 +40,12 @@ try {
   console.log('发言', { id, speech, occurrence, via, source:preview.sources.reports[0],
     current:preview.verification.status, hypothetical:preview.readingVerification.positive.confidence })
   assert.equal(organize({include:[via]}).active,1)
-  const yes = m.remember({ ...enter, agent, when:card, confidence:0.9 }).id
-  const no = m.remember({ ...enter, agent, when:{...card, negated:true}, confidence:0.1 }).id
+  const yes = m.remember({ ...enter, agent, antecedent:card, confidence:0.9 }).id
+  const no = m.remember({ ...enter, agent, antecedent:{...card, negated:true}, confidence:0.1 }).id
   const include = [via,yes,no]
   include.forEach((id,i) => grant(id,i+1))
-  const task = organize({include}).tasks.find(t => t.kind === 'belief')
+  const task = organize({include}).tasks.find(t => t.kind === 'belief' && t.goal.relation === enter.relation)
+  assert.ok(task, '应当能从白卡及条件规则推出可进入北馆')
   const { library } = organize({adopt:[task.key]})
   const first = (await recall(enter)).verification.positive
   console.log('收纳', first)

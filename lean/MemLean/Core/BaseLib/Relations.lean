@@ -9,7 +9,7 @@ inductive Slot where
 inductive Meaning where
   | opaqueRelation | agrees | opposes | reports | occurrence | qualifies
   | membership | disambiguates | association | time | place | origin | manner
-  | trait | state | degree
+  | trait | state | degree | phase | cause | reference
   | implies | requires | conjunction | disjunction | equivalent | excludes
   deriving DecidableEq, Repr
 
@@ -22,6 +22,25 @@ structure Definition where
     licenses neither an endorsement nor an inference from its Wiki. -/
 def Event.category : Entity := ⟨"事件"⟩
 def Original.category : Entity := ⟨"原文"⟩
+
+/-- A qualifier describes the proposition in its subject position. Only
+    conditions and temporal restrictions admit scoped rule application.
+    A manner, place or degree of the antecedent need not describe the result. -/
+inductive Qualifier where
+  | scope | time | detail
+  deriving DecidableEq, Repr
+
+def Definition.qualifier? (d : Definition) : Option Qualifier :=
+  match d.meaning with
+  | .qualifies => some .scope
+  | .time => some .time
+  | .place | .manner | .degree | .phase | .cause => some .detail
+  | _ => none
+
+def Definition.opensScope (d : Definition) : Bool :=
+  match d.qualifier? with
+  | some .scope | some .time => true
+  | _ => false
 
 def Definition.objectCategory? (d : Definition) : Option Entity :=
   match d.meaning with
@@ -43,18 +62,21 @@ structure Vocabulary where
 def vocabulary : List Vocabulary := [
   ⟨"蕴含", ["推出", "蕴涵", "包含", "成立需要", "充分条件"], ⟨.proposition, .proposition, .implies⟩, "A → B，由前件推得后件，A 是 B 的充分条件"⟩,
   ⟨"前提", ["前提于", "是其前提", "是其必要条件", "必要条件"], ⟨.proposition, .proposition, .requires⟩, "B → A，只有 A 才 B，A 是 B 的必要条件"⟩,
-  ⟨"限定", ["适用", "适用于", "限定于"], ⟨.proposition, .either, .qualifies⟩, "给命题或规则限定对象、时间或情境，推导结果保留必要条件"⟩,
+  ⟨"限定", ["适用", "适用于", "限定于"], ⟨.proposition, .either, .qualifies⟩, "命题或规则的适用条件、对象或情境，推导结果保留必要条件。时间另用时间关系"⟩,
   ⟨"认为", ["觉得", "相信"], ⟨.entity, .proposition, .agrees⟩, "某人对命题的判断或看法"⟩,
   ⟨"赞同", ["同意", "赞成", "认可"], ⟨.entity, .proposition, .agrees⟩, "某人支持一个观点"⟩,
   ⟨"反对", ["明确反对", "持反对意见"], ⟨.entity, .proposition, .opposes⟩, "某人赞同命题的否定"⟩,
-  ⟨"曾说过", ["说过", "曾说", "说"], ⟨.entity, .proposition, .reports⟩, "某人发言提到的内容，仅记录转述"⟩,
+  ⟨"说", ["言说"], ⟨.entity, .proposition, .reports⟩, "S=(人,说,内容命题)。核对本层的修饰语。说不补时间，明确说过用(S,时间,曾经)，有发言日期时用日期替换曾经。普通引语省略 source，不推定赞同。"⟩,
   ⟨"特征", ["具有特征", "具有特质", "具有特性", "特性"], ⟨.entity, .entity, .trait⟩, "事物的性质、人的性格或特点"⟩,
-  ⟨"状态", ["处于状态", "状态为"], ⟨.entity, .entity, .state⟩, "此刻的状况或暂时处境"⟩,
+  ⟨"状态", ["处于状态", "状态为"], ⟨.entity, .entity, .state⟩, "事物的状况或处境，适用时间另行限定"⟩,
   ⟨"程度", ["程度为", "程度是"], ⟨.proposition, .entity, .degree⟩, "性质或状态有多强，如很、格外、有点"⟩,
   ⟨"发生在", ["发生于", "归入事件"], ⟨.proposition, .entity, .occurrence⟩, "把一次动作归到具体事件"⟩,
-  ⟨"时间", ["时间为", "发生时间"], ⟨.entity, .entity, .time⟩, "事件何时发生，日期或时刻"⟩,
-  ⟨"地点", ["地点为", "发生地点"], ⟨.entity, .entity, .place⟩, "事件在哪里发生，场所或位置"⟩,
-  ⟨"方式", ["方式为", "进行方式"], ⟨.entity, .entity, .manner⟩, "事件如何进行，途径或手段"⟩,
+  ⟨"时间", ["时间为", "发生时间"], ⟨.either, .either, .time⟩, "命题何时适用或事件何时发生。相对时间有明确参照时用 (时间值,参照,锚点) 作宾语"⟩,
+  ⟨"参照", ["相对于"], ⟨.entity, .either, .reference⟩, "相对时间所依据的事件、时点或已限定的时间。保留原句的参照，不随查询时间移动"⟩,
+  ⟨"进程", ["进度阶段"], ⟨.either, .entity, .phase⟩, "动作处于哪个阶段，如进行中、已完成"⟩,
+  ⟨"地点", ["地点为", "发生地点"], ⟨.either, .entity, .place⟩, "命题涉及的场所或事件发生的位置"⟩,
+  ⟨"方式", ["方式为", "进行方式"], ⟨.either, .entity, .manner⟩, "动作或事件的途径、媒介或手段"⟩,
+  ⟨"原因", ["缘由"], ⟨.either, .either, .cause⟩, "动作、状态或事件的原因。与原文出处、逻辑前提分别记录"⟩,
   ⟨"原文", ["原文来自", "原文编号"], ⟨.proposition, .entity, .origin⟩, "指向原文实体，原始消息或文档正文保存在该实体的 Wiki"⟩,
   ⟨"类别", ["属于类别", "归类为", "是一种"], ⟨.entity, .entity, .membership⟩, "一个实例所属的分类"⟩,
   ⟨"消歧", ["消歧义", "义项"], ⟨.entity, .entity, .disambiguates⟩, "区分同名事物，从名称指向具体义项"⟩,
@@ -153,8 +175,27 @@ end Attribute
 def appliesTo (p : Proposition) (context : Term) : Proposition :=
   .triple (.proposition p) ⟨"限定"⟩ context
 
+namespace Temporal
+
+def past : Entity := ⟨"曾经"⟩
+def present : Entity := ⟨"现在"⟩
+def future : Entity := ⟨"未来"⟩
+def values : List Entity := [past, present, future]
+
+def relative (value : Entity) (anchor : Term) : Term :=
+  .proposition (.triple (.entity value) ⟨"参照"⟩ anchor)
+
+def during (p : Proposition) (t : Term) : Proposition :=
+  .triple (.proposition p) ⟨"时间"⟩ t
+
+theorem reference_identity (p : Proposition) (v : Entity) (a b : Term) :
+    during p (relative v a) = during p (relative v b) ↔ a = b := by
+  simp [during, relative]
+
+end Temporal
+
 def report (who : Entity) (p : Proposition) (c : Confidence := Confidence.one) : Proposition :=
-  .triple (.entity who) ⟨"曾说过"⟩ (.proposition p) c
+  .triple (.entity who) ⟨"说"⟩ (.proposition p) c
 
 namespace Scope
 
@@ -196,6 +237,9 @@ theorem quotation (a b : Entity) (p : Proposition) (c : Confidence) :
   simp [readOne, report]
   intro _
   rfl
+
+theorem timed_opinion (a b : Entity) (p : Proposition) (c : Confidence) (t : Term) :
+    readOne a (Temporal.during (opinion b p c) t) = none := rfl
 
 def conditional (r : Relation) : Bool :=
   match (define r).meaning with

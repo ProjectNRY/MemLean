@@ -30,9 +30,11 @@ export function connective(value: Proposition) {
 
 // Scope inspection is for candidate selection only. Include the body,
 // possible scoped rules and exclusions on the guards. Do not open quotations.
-function qualified(p: Proposition) {
+export function qualified(p: Proposition) {
   const [body, guard] = p.args
-  if (definition(p.relation.id).meaning === 'qualifies' && body.kind === 'Apply') return { body, guard }
+  if (body.kind !== 'Apply') return
+  const mode = definition(p.relation.id).qualifier
+  if (mode === 'scope' || mode === 'time') return { body, guard, mode }
 }
 
 function* components(p: Proposition): Generator<Proposition> {
@@ -40,7 +42,7 @@ function* components(p: Proposition): Generator<Proposition> {
   const scope = qualified(p)
   if (scope) {
     yield* components(scope.body)
-    if (scope.guard.kind === 'Apply') yield* components(scope.guard)
+    if (scope.mode === 'scope' && scope.guard.kind === 'Apply') yield* components(scope.guard)
     return
   }
   const link = connective(p)

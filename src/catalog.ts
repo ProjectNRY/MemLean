@@ -8,6 +8,11 @@ export function grams(text: string) {
 }
 
 type Variant = { id: number; confidence: number; negated: boolean }
+export function areComplementary(relation: string, variants: Variant[]) {
+  return variants.length === 2 && variants[0].negated !== variants[1].negated &&
+    oppositeScores(relation, variants[0].confidence, [variants[1].confidence])[0] === 'duplicate'
+}
+
 export type Group = {
   id: number; key: string; atom: Proposition; variants: Variant[]
   complementary: boolean
@@ -79,8 +84,7 @@ export class Catalog {
         if (definition(atom.relation.id).meaning === 'disambiguates') this.senses.add(body)
       }
       const signs = new Set(variants.map(v => v.negated))
-      const complementary = variants.length === 2 && signs.size === 2 &&
-        oppositeScores(atom.relation.id, variants[0].confidence, [variants[1].confidence])[0] === 'duplicate'
+      const complementary = areComplementary(atom.relation.id,variants)
       const signed = complementary ? text : signs.size === 2 ? text + '（同时有肯定和否定记录）'
         : signs.has(true) ? '并非「' + text + '」' : text
       this.groups.set(body, {

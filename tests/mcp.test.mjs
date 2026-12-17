@@ -53,8 +53,10 @@ test('stdio Remember and Recall across sessions with real model services', async
   assert.deepEqual((await recall('空库')).candidates, [])
   const args = ['CyanFalse', '苹果']
   const first = await save('喜欢', args, { confidence: 0.95 })
+  assert.ok(Number.isSafeInteger(first.createdAtMs))
+  assert.equal(first.createdAtMs,first.recordedAtMs)
   assert.deepEqual(await save('喜欢', args, { confidence: 0.95 }),
-    { id: first.id, stored: false, warnings: ['duplicate'] })
+    { ...first, stored: false, warnings: ['duplicate'] })
   const second = await save('喜欢', args, { confidence: 0.8 })
   assert.deepEqual(second.warnings, ['different_confidence'])
   const opposite = await save('喜欢', args, { confidence: 0.8, negated: true })

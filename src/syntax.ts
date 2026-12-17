@@ -18,6 +18,21 @@ type Links = {subjectClause?:number | number[]; objectClause?:number | number[]}
 const endpoints = ['subject','object'] as const
 const inside = ([a,b]:Span,[c,d]:Span) => a <= c && c < d && d <= b
 
+// The provider may skip a particle between its spans. Preserve uncovered
+// text locally without guessing what it modifies or which relation to use.
+function gaps(chars: string[], range: Span, spans: Span[]) {
+  const result: string[] = []
+  let start = range[0]
+  for (const [a,b] of [...spans.toSorted((x,y)=>x[0]-y[0]), [range[1],range[1]]]) {
+    if (start < a) {
+      const text = chars.slice(start,a).join('').replace(/^[\p{P}\s]+|[\p{P}\s]+$/gu,'')
+      if (text) result.push(text)
+    }
+    start = Math.max(start,b)
+  }
+  return result.length ? result : undefined
+}
+
 function decode(text: string, raw: unknown, partial = false) {
   const chars = Array.from(text)
   const slice = ([start,end]:Span) => {
@@ -46,7 +61,7 @@ function decode(text: string, raw: unknown, partial = false) {
         .filter((s):s is Span=>s !== undefined)
       const extent:Span = spans.reduce(([a,b],[c,d])=>[Math.min(a,c),Math.max(b,d)])
       positions.set(i,positions.size)
-      return [{node,value,extent}]
+      return [{node,value,extent,spans}]
     } catch {
       partial = true
       return []
@@ -55,7 +70,8 @@ function decode(text: string, raw: unknown, partial = false) {
   if (!parts.length && partial) throw Error('no usable clause')
   const attached = new Set<number>()
   const contexts = new Map<number,string>()
-  const syntax = parts.map(({node,value},i)=>{
+  const ranges = new Map<number,Span>()
+  const syntax = parts.map(({node,value,extent,spans},i)=>{
     const links: Links = {}
     for (const side of endpoints) {
       const key = side === 'subject' ? 'subjectClause' : 'objectClause'
@@ -73,11 +89,14 @@ function decode(text: string, raw: unknown, partial = false) {
       for (const j of refs) {
         attached.add(j)
         // A sibling's words shouldn't influence a relation choice in this clause.
-        contexts.set(j,slice(refs.length === 1 ? range : parts[j].extent))
+        const context = refs.length === 1 ? range : parts[j].extent
+        ranges.set(j,context)
+        contexts.set(j,slice(context))
       }
       links[key] = refs.length === 1 ? refs[0] : refs
     }
-    return {...value,...links}
+    const context: Span = parts.length === 1 && !partial ? [0,chars.length] : ranges.get(i) ?? extent
+    return {...value,...links,unassigned:gaps(chars,context,spans)}
   })
   return {syntax,contexts,warning:partial ? 'syntax_partial' : undefined}
 }
@@ -126,4 +145,52 @@ export async function syntaxHints(sentences: string[]) {
     }
   } catch { /* Keep ordinary relation prediction available offline. */ }
   return hints
+}
+
+type Request = {
+  text: string
+  expectsClause?: (predicate: string, side: 'subject' | 'object') => boolean
+}
+
+// A provider may return the entire quoted text as a flat endpoint. For a
+// declared proposition slot, ask once about that exact substring. All
+// requests share a single additional batch. A failed pass leaves the text
+// intact and never promotes a detached child to a root.
+export async function clauseHints(requests: Request[]) {
+  const primary = await syntaxHints(requests.map(r=>r.text).filter(Boolean))
+  const pending: {index:number; parent:number; key:keyof Links; text:string}[]=[]
+  const results = requests.map(({text,expectsClause},index)=>{
+    const hint=primary.get(text)
+    if (!hint?.syntax || hint.warning || !expectsClause) return hint
+    const syntax=hint.syntax.map((node,parent)=>{
+      if (!node.predicate || node.coordinated) return node
+      for (const side of endpoints) {
+        const key=side==='subject' ? 'subjectClause' : 'objectClause'
+        const phrase=node[side]
+        if (phrase && phrase!==text && node[key]===undefined && expectsClause(node.predicate,side))
+          pending.push({index,parent,key,text:phrase})
+      }
+      return {...node}
+    })
+    return {...hint,syntax,contexts:new Map(hint.contexts)}
+  })
+  if (!pending.length) return results
+  const missing=[...new Set(pending.map(r=>r.text))].filter(t=>!primary.has(t))
+  const secondary=await syntaxHints(missing.slice(0,8))
+  for (const {index,parent,key,text} of pending) {
+    const candidate=primary.get(text) ?? secondary.get(text)
+    const child=candidate?.syntax
+    if (!candidate || !child?.length || candidate.warning || !child[0].subject ||
+        (!child[0].object && !child[0].adjective) || nestClauses(child).length!==1) continue
+    const target=results[index]!
+    const base=target.syntax!.length
+    target.syntax![parent][key]=base
+    const shift=(id?:number|number[])=>id===undefined ? undefined :
+      Array.isArray(id) ? id.map(n=>base+n) : base+id
+    for (const [i,c] of child.entries()) {
+      target.syntax!.push({...c,subjectClause:shift(c.subjectClause),objectClause:shift(c.objectClause)})
+      target.contexts!.set(base+i,candidate.contexts?.get(i) ?? text)
+    }
+  }
+  return results
 }

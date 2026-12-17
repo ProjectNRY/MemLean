@@ -5,7 +5,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { replayProofs } from './cognize.js'
 import { baseLibrary, canonical, check, commonLibrary, recipe, type LibraryData, type Proposition } from './index.js'
-import { Beliefs, type Certificate, type CompiledProof, type Entry } from './beliefs.js'
+import { Beliefs, qualified, type Certificate, type CompiledProof, type Entry } from './beliefs.js'
 import { digest, type Graph } from './storage.js'
 
 // Lean identifiers are always generated. Only string literals contain user data.
@@ -92,7 +92,7 @@ function privateModule(graph: Graph, reviewer: string, rows: Declarations, selec
     const context = 'sources_' + b.key
     const theorem = 'belief_' + b.key
     code.push(`def ${context} : List Proposition := [${args.join(', ')}]`)
-    const scoped = target.relation.id === '限定'
+    const scoped = qualified(target)
     const proof = expression.replace(/#(\d+)/g, (_, i) =>
       scoped ? `(Qualification.useInstance ${context} ${goal} ${i} (by decide))`
         : `(useSource ${context} ${args[Number(i)]} ${i} rfl)`)

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
 import type { Graph } from './storage.js'
 import { z } from 'zod'
-import type { Beliefs } from './beliefs.js'
+import { qualified, type Beliefs } from './beliefs.js'
 import { recordProofOpinion } from './lifecycle.js'
 import { definition, not, type Proposition } from './index.js'
-import type { Group } from './catalog.js'
+import { areComplementary, type Group } from './catalog.js'
 
 export const reviewer = z.string().trim().min(1).max(128)
 const taskKey = z.string().regex(/^[0-9a-f]{32}$/)
@@ -62,7 +62,7 @@ function item(kind: string, a: Group, b?: Group) {
   return { key, kind, groups: records.map(r => r.id) }
 }
 
-export function nominations(groups: Group[], reviewed = new Set<number>()) {
+function nominations(groups: Group[], reviewed: Set<number>, recorded: (id:number)=>boolean) {
   // A matching standard predicate may be far outside the lexical window.
   // Exact ordered endpoints only nominate a review, never an equivalence.
   const args = groups.map(g => JSON.stringify(g.atom.args))
@@ -76,12 +76,20 @@ export function nominations(groups: Group[], reviewed = new Set<number>()) {
   }
   const suggestions = groups.map((g, i) =>
     definition(g.atom.relation.id).meaning === 'opaqueRelation' ? standards.get(args[i]) : undefined)
+  const disputes = []
   const items = []
   for (const [i, current] of groups.entries()) {
-    if (current.variants.length > 1 && !current.complementary &&
-        !current.variants.some(v => reviewed.has(v.id))) {
-      const signs = new Set(current.variants.map(v => v.negated))
-      items.push(item(signs.size > 1 ? 'opposite' : 'different_confidence', current))
+    if (current.variants.length > 1 && !current.complementary) {
+      // The same graph node may later be submitted in its own right.
+      // Keep quoted wording for vocabulary review, but never let it start
+      // a dispute or change the key of an already reviewed dispute.
+      const variants = current.variants.filter(v => recorded(v.id))
+      if (variants.length > 1 && !variants.some(v => reviewed.has(v.id)) &&
+          !areComplementary(current.atom.relation.id,variants)) {
+        const signs = new Set(variants.map(v => v.negated))
+        const task = item(signs.size > 1 ? 'opposite' : 'different_confidence', {...current,variants})
+        disputes.push({...task, variantIds:variants.map(v=>v.id)})
+      }
     }
     for (const candidate of suggestions[i] ?? []) {
       items.push({ ...item('relation', current, candidate), suggestedRelation: candidate.atom.relation.id })
@@ -95,7 +103,7 @@ export function nominations(groups: Group[], reviewed = new Set<number>()) {
       if (++count === 2) break
     }
   }
-  return items
+  return {disputes, vocabulary:items}
 }
 
 // Only used to build a publication or load it under new external premises.
@@ -123,7 +131,7 @@ export function review(
   // no premise, and we need not enumerate combinations of all known guards.
   const targets = new Map(beliefs.targets)
   for (const g of groups) {
-    if (definition(g.atom.relation.id).meaning === 'qualifies') targets.set(g.key, g.atom)
+    if (qualified(g.atom)) targets.set(g.key, g.atom)
   }
   const certificates = [...targets.values()].flatMap(goal => {
     const cert = beliefs.certificate(goal)
@@ -177,7 +185,11 @@ export function review(
     reviewed.add(Number(row.opinion))
     reviewed.add(Number(row.object_prop))
   }
-  const items = [...nominations(groups, reviewed), ...derived]
+  const recorded = db.prepare('SELECT 1 FROM propositions WHERE id=? AND recorded_at_ms IS NOT NULL')
+  // Event and original names often contain participant names. Lexical
+  // suggestions must not fill the first page ahead of verified proofs.
+  const {disputes,vocabulary} = nominations(groups, reviewed, id=>!!recorded.get(id))
+  const items = [...disputes, ...derived, ...vocabulary]
   const valid = new Set(items.map(i => i.key))
   const save = db.prepare('INSERT OR IGNORE INTO review_progress(reviewer, key) VALUES (?, ?)')
   let stored = 0

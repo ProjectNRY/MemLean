@@ -25,8 +25,8 @@ test('unit-weight claims stay distinct from the public judgments about them', as
   assert.equal(records.length, common.propositions)
   assert.equal(common.entities.length, 12)
   assert.equal(common.entities.includes('Alice'), false)
-  assert.deepEqual(common.relations.slice(0,24), [...vocabulary().map(d=>d.id), '等于', '升起于'])
-  for (const predicate of ['年龄','职业是']) {
+  assert.deepEqual(common.relations.slice(0,vocabulary().length+2), [...vocabulary().map(d=>d.id), '等于', '升起于'])
+  for (const predicate of ['年龄','职业']) {
     assert.ok(common.relations.includes(predicate))
     assert.equal(definition(predicate).meaning,'opaqueRelation')
   }
@@ -35,7 +35,7 @@ test('unit-weight claims stay distinct from the public judgments about them', as
   const premises = records.map(r => r.id)
   for (const [relation, left, right, name, status] of cases) {
     const p = { relation, args:[left, right] }
-    const { id } = m.remember({ ...p, source:{who:'Bob',event:'E-' + right,what:'msg-' + right} })
+    const { id,createdAtMs,recordedAtMs } = m.remember({ ...p, source:{who:'Bob',event:'E-' + right,what:'msg-' + right} })
     const goal = {ref:id}
     const local = m.check({premises:[id], goal, belief:true})
     assert.equal(local.status, 'supported')
@@ -46,7 +46,7 @@ test('unit-weight claims stay distinct from the public judgments about them', as
     const result = await m.recall({agent,query:left,goal})
     assert.deepEqual(result.verification, m.check({agent,premises,goal}))
     assert.equal(result.verification.status, status)
-    assert.deepEqual(result.sources.records, [{ id, confidence:1 }])
+    assert.deepEqual(result.sources.records, [{ id, confidence:1,createdAtMs,recordedAtMs }])
     assert.deepEqual(result.sources.reports[0].what, ['msg-' + right])
     assert.equal(result.sources.reports[0].speechConfidence, 1)
     if (name) {
@@ -67,8 +67,8 @@ test('unit-weight claims stay distinct from the public judgments about them', as
 test('the Lean vocabulary supplies canonical names, signatures and searchable aliases', async t => {
   const m = new Memory(':memory:')
   t.after(() => m.close())
-  assert.equal(vocabulary().length,22)
-  assert.equal(vocabulary().flatMap(d=>d.aliases).length,55)
+  assert.equal(vocabulary().length,25)
+  assert.equal(vocabulary().flatMap(d=>d.aliases).length,56)
   for (const d of vocabulary()) {
     assert.ok(d.aliases.length && d.gloss)
     for (const name of [d.id, ...d.aliases]) assert.deepEqual(definition(name), d)
@@ -82,8 +82,8 @@ test('the Lean vocabulary supplies canonical names, signatures and searchable al
   assert.equal(row.args[1].relation, '状态')
   assert.equal(m.check({agent:'甲',premises:[saved.id],goal:args[1]}).positive.confidence, 0.6)
   assert.throws(() => m.remember({relation:'相信', args:['甲','乙']}), /Proposition/)
-  assert.notEqual(m.remember({relation:'说过', args}).id, saved.id)
-  assert.equal(assess([pair('说过',entity('甲'),a)],pair('相信',entity('甲'),a)).status,'unknown')
+  assert.notEqual(m.remember({relation:'说', args}).id, saved.id)
+  assert.equal(assess([pair('说',entity('甲'),a)],pair('相信',entity('甲'),a)).status,'unknown')
   assert.equal(assess([pair('推出',a,b),a],b).status,'supported')
   assert.equal(assess([pair('是其必要条件',a,b),a],b).status,'unknown')
   const byAlias = await m.recall({query:'同意', relations:true, limit:1})
@@ -98,7 +98,7 @@ test('a triple always has two endpoints, BaseLib defines sorts together with mea
   assert.throws(() => apply(relation('任意'), []))
   assert.throws(() => apply(relation('任意'), [a,b,c]))
   assert.throws(() => pair('任意',a,relation('喜欢')))
-  assert.throws(() => pair('曾说过',a,b))
+  assert.throws(() => pair('说',a,b))
   assert.throws(() => pair('互斥',a,entity('条件')))
   assert.equal(definition('代号').meaning, 'opaqueRelation')
   assert.equal(definition('消歧义').meaning, 'disambiguates')
@@ -106,8 +106,39 @@ test('a triple always has two endpoints, BaseLib defines sorts together with mea
   const person = entity('小林')
   assert.deepEqual(readOpinion('小林',pair('反对',person,a)),not(a))
   assert.equal(readOpinion('小林',not(pair('认为',person,a))),null)
-  assert.equal(readOpinion('小林',pair('曾说过',person,a)),null)
+  assert.equal(readOpinion('小林',pair('说',person,a)),null)
   assert.equal(check([pair('适用于',a,person)],a).status,'unknown')
+})
+
+test('atomic speech, relative time and details have separate Lean signatures and preserve attachment order',async t=>{
+  const m=new Memory(':memory:')
+  t.after(()=>m.close())
+  assert.equal(definition('说').meaning,'reports')
+  for (const name of ['说过','曾说','曾说过']) assert.equal(definition(name).meaning,'opaqueRelation')
+  assert.deepEqual(vocabulary().filter(d=>d.qualifier).map(d=>d.id),
+    ['限定','程度','时间','进程','地点','方式','原因'])
+  assert.equal(definition('前提').qualifier,undefined)
+  const found=await m.recall({relations:true,query:'时间',limit:1})
+  assert.equal(found.relations[0].qualifier,'time')
+  assert.deepEqual(found.relations[0].suggestedValues,['曾经','现在','未来'])
+  const p=(relation,...args)=>({relation,args})
+  const claim=p('职业是','Alice','医生')
+  const speech=p('说','Bob',claim)
+  const manner=p('方式',speech,'邮件')
+  const time=p('时间',speech,'昨天')
+  const nested=p('时间',manner,'昨天')
+  const other=p('方式',time,'邮件')
+  const {results}=m.remember({items:[manner,time,nested,other]})
+  assert.equal(new Set(results.map(r=>r.id)).size,4)
+  assert.equal(m.query({relation:'说'}).records.length,1)
+  assert.equal(m.query({relation:'职业'}).records.length,1)
+  assert.equal(m.remember(nested).id,results[2].id)
+  assert.equal(m.check({premises:results.slice(0,2).map(r=>r.id),goal:nested}).status,'unknown')
+  assert.equal(m.check({premises:[results[2].id],goal:other}).status,'unknown')
+  assert.equal((await m.recall({query:'医生',goal:claim})).sources.reports.length,0)
+  assert.throws(()=>m.remember({...claim,when:time}))
+  const rule=m.remember({...claim,antecedent:time})
+  assert.equal(m.query({id:rule.id}).records[0].relation,'蕴含')
 })
 
 test('logical triples support conversions, directed conditions and explicit conflict', () => {
@@ -136,7 +167,7 @@ test('logical triples support conversions, directed conditions and explicit conf
   assert.equal(check([a,implies(and(a,b),c)],c).status,'unknown')
   // Unit marginals force a unit intersection, even without independence.
   assert.equal(assess([a,b,implies(and(a,b),c)],c).positive.confidence,1)
-  assert.equal(check([a,pair('曾说过',entity('小林'),contains)],b).status,'unknown')
+  assert.equal(check([a,pair('说',entity('小林'),contains)],b).status,'unknown')
 })
 
 test('a domain predicate can have explicit rules without becoming a connective', () => {
@@ -225,10 +256,10 @@ test('named holes preserve speech, context, signed library bindings and missing 
   assert.deepEqual(from.libraryMatches.map(x=>[x.binding,x.owner,x.id]), [[{Where:'东边'},'常识','lib:CommonLib:east']])
   assert.deepEqual(from.verification.negative.steps, ['lib:CommonLib:west'])
   const find = (relation,...args) => m.query({pattern:{relation,args}}).records.map(r=>r.binding)
-  assert.deepEqual(find('曾说过',{var:'Who'},{ref:report.id}), [{Who:'Bob'}])
-  assert.throws(()=>find('曾说过',{ref:report.id},{var:'Who'}), /Entity, Proposition/)
-  assert.throws(()=>find('曾说过',{var:'x'},{var:'x'}), /Entity, Proposition/)
-  assert.equal(find('曾说过','Bob',{var:'What'})[0].What.relation,'升起于')
+  assert.deepEqual(find('说',{var:'Who'},{ref:report.id}), [{Who:'Bob'}])
+  assert.throws(()=>find('说',{ref:report.id},{var:'Who'}), /Entity, Proposition/)
+  assert.throws(()=>find('说',{var:'x'},{var:'x'}), /Entity, Proposition/)
+  assert.equal(find('说','Bob',{var:'What'})[0].What.relation,'升起于')
   assert.deepEqual(find('时间','E0',{var:'When'}), [{When:'周一'}])
   assert.deepEqual(find('方式','E0',{var:'How'}), [{How:'口述'}])
   assert.deepEqual(find('原文',{ref:report.occurrence},{var:'What'}), [{What:'msg-1'}])

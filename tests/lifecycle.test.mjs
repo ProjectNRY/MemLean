@@ -27,6 +27,25 @@ function setup(t) {
   return { m, db, path, put, endorse, prove, consolidate }
 }
 
+test('long event names cannot push a dispute or a proved conclusion behind spelling suggestions', t => {
+  const {m,put,consolidate}=setup(t)
+  const source={who:'小林',event:'小林说明白卡_(北馆访谈FT-42第3段)',
+    when:'2026-12-01',what:'北馆访谈原文_(FT-42第3段)',how:'口述'}
+  m.remember({...A,source})
+  const observed=put(A)
+  const rule=put({...B,antecedent:A})
+  const variants=[m.remember(C).id,m.remember({...C,negated:true}).id]
+  const first=consolidate({include:[observed,rule],limit:2})
+  assert.deepEqual(first.tasks.map(task=>task.kind),['opposite','belief'])
+  const [dispute,proof]=first.tasks
+  assert.deepEqual(dispute.variantIds,variants)
+  assert.deepEqual(proof.verification.positive.steps,[observed,rule])
+  assert.ok(first.remaining>0)
+  const next=consolidate({completed:[dispute.key],adopt:[proof.key]})
+  assert.equal(next.adopted,1)
+  assert.ok(next.tasks.some(task=>task.kind==='entity'))
+})
+
 test('only the submitted P2 admits P1, with no grant required and no side effects on its source', async t => {
   const {m, db, consolidate} = setup(t)
   const input = { ...A, source:origin }
@@ -136,8 +155,8 @@ test('a probability conflict leaves the library intact until Lean repair, then r
   const {m,db,path,put,endorse,prove,consolidate} = setup(t)
   const original = m.remember({...A,source:origin})
   const a = m.remember(quote(original.id,0.8)).id
-  const ab = put({...B,when:A,confidence:0.9})
-  const bc = put({...C,when:B,confidence:0.5})
+  const ab = put({...B,antecedent:A,confidence:0.9})
+  const bc = put({...C,antecedent:B,confidence:0.5})
   const d = put({...D,confidence:1})
   const include = [a,ab,bc,d]
   for (const id of include) endorse(id)
@@ -193,8 +212,8 @@ test('a probability conflict leaves the library intact until Lean repair, then r
 test('compiled theorems start a new proof, preserve provenance and only edits reach the compiler', async t => {
   const {m,path,put,consolidate,prove} = setup(t)
   const a = put({...A,confidence:0.8})
-  const ab = put({...B,when:A,confidence:0.9})
-  const bc = put({...C,when:B,confidence:0.5})
+  const ab = put({...B,antecedent:A,confidence:0.9})
+  const bc = put({...C,antecedent:B,confidence:0.5})
   const first = consolidate({include:[a,ab,bc]})
   assert.deepEqual(first.library.compilation,{compiled:3,reused:0,removed:0})
   const task = first.tasks.find(t=>t.kind==='belief' && t.goal.args[1]==='通行证')
@@ -234,7 +253,7 @@ test('compiled theorems start a new proof, preserve provenance and only edits re
 
 test('two compiled conclusions retain their common probability constraint without granting the underlying premise', async t => {
   const {m,put,consolidate,prove} = setup(t)
-  const include = [put({...A,confidence:0.6}),put({...B,when:A}),put({...C,when:A})]
+  const include = [put({...A,confidence:0.6}),put({...B,antecedent:A}),put({...C,antecedent:A})]
   const adopt = consolidate({include}).tasks.filter(t=>t.kind==='belief').map(t=>t.key)
   const goal = {relation:'且',args:[B,C]}
   const before = await prove(goal)
@@ -248,7 +267,7 @@ test('two compiled conclusions retain their common probability constraint withou
 
 test('removing one source rebuilds an adopted proof along an independent path', async t => {
   const {put,endorse,prove,consolidate} = setup(t)
-  const ids = [put(A),put({...B,when:A}),put(D),put({...B,when:D})]
+  const ids = [put(A),put({...B,antecedent:A}),put(D),put({...B,antecedent:D})]
   for (const id of ids) endorse(id)
   const task = consolidate({include:ids}).tasks.find(t=>t.kind==='belief')
   consolidate({adopt:[task.key]})
@@ -269,7 +288,7 @@ test('removing one source rebuilds an adopted proof along an independent path', 
 function adoptedCycle(t) {
   const setupResult = setup(t)
   const {put,consolidate,db} = setupResult
-  const a = put(A), ab = put({...B,when:A}), bc = put({...C,when:B}), ca = put({...A,when:C})
+  const a = put(A), ab = put({...B,antecedent:A}), bc = put({...C,antecedent:B}), ca = put({...A,antecedent:C})
   const tasks = consolidate({include:[a,ab,bc,ca]}).tasks.filter(item=>item.kind==='belief')
   assert.equal(tasks.length,2)
   assert.equal(consolidate({adopt:tasks.map(item=>item.key)}).adopted,2)
@@ -315,7 +334,7 @@ test('a pending correction cannot be preempted by another spelling or a new rout
   consolidate({repair})
   const another = put(B)
   assert.notEqual(another,b.opinion)
-  const d = put(D), db = put({...B,when:D})
+  const d = put(D), db = put({...B,antecedent:D})
   const next = consolidate({include:[another,d,db]})
   assert.deepEqual(next.blocked.map(x=>[x.opinion,x.reason]),[[another,'repair_pending'],[db,'repair_pending']])
   assert.deepEqual(next.blocked.map(x=>x.via),[[denial],[denial]])
@@ -344,7 +363,7 @@ test('reinstating the original root replays derived opinions without making them
 
 test('replacement of a proof opinion does not turn the previous output into a new root', async t => {
   const {put,consolidate,prove,db,endorse} = setup(t)
-  const a = put(A), ab = put({...B,when:A})
+  const a = put(A), ab = put({...B,antecedent:A})
   const task = consolidate({include:[a,ab]}).tasks.find(t=>t.kind==='belief')
   consolidate({adopt:[task.key]})
   const saved = db.prepare('SELECT opinion FROM proofs WHERE reviewer=?')
@@ -360,7 +379,7 @@ test('replacement of a proof opinion does not turn the previous output into a ne
   const replays = consolidate({include:[old,current]})
   assert.deepEqual(replays.blocked.map(x=>x.reason),['lost_support','lost_support'])
   assert.equal((await prove(B)).status,'unknown')
-  const d = put(D), dbRule = put({...B,when:D})
+  const d = put(D), dbRule = put({...B,antecedent:D})
   const rebuilt = consolidate({include:[old,d,dbRule]})
   assert.deepEqual(rebuilt.blocked,[])
   assert.deepEqual(rebuilt.returned,[])
@@ -374,7 +393,7 @@ test('resolving another dispute cannot restore a contested root indirectly', asy
   const noA = put({...A,negated:true}), noD = put({...D,negated:true})
   consolidate({repair:{opinion:noA,side:'lean'}})
   consolidate({repair:{opinion:noD,side:'lean'}})
-  const rule = put({...A,when:D})
+  const rule = put({...A,antecedent:D})
   assert.equal(consolidate({include:[rule]}).active,1)
   const blocked = consolidate({include:[d]})
   assert.deepEqual(blocked.blocked,[{opinion:d,reason:'repair_pending',via:[noA]}])
@@ -395,8 +414,8 @@ test('ordinary acceptance verifies both the proof and the proposed probability, 
   const {m,put,endorse,consolidate,prove} = setup(t)
   const original = m.remember({...A,source:origin})
   const a = m.remember(quote(original.id,0.8)).id
-  const ab = put({...B,when:A,confidence:0.9})
-  const ba = put({...B,when:{...A,negated:true},confidence:0.1})
+  const ab = put({...B,antecedent:A,confidence:0.9})
+  const ba = put({...B,antecedent:{...A,negated:true},confidence:0.1})
   for (const id of [a,ab,ba]) endorse(id)
   consolidate({include:[a,ab,ba]})
   const b = m.remember(B).id
@@ -420,7 +439,7 @@ test('ordinary acceptance verifies both the proof and the proposed probability, 
 
 test('explicit Lean repair of a derived goal releases terminal steps and leaves shared antecedents intact', async t => {
   const {put,endorse,consolidate,prove} = setup(t)
-  const inputs = [put(A),put({...B,when:A}),put(D),put({...B,when:D}),put({...C,when:A})]
+  const inputs = [put(A),put({...B,antecedent:A}),put(D),put({...B,antecedent:D}),put({...C,antecedent:A})]
   for (const id of inputs) endorse(id)
   const task = consolidate({include:inputs}).tasks.find(t => t.kind==='belief' && t.goal.args[1]==='通行证')
   consolidate({adopt:[task.key]})
@@ -461,7 +480,7 @@ test('authorized estimates cannot conceal an incompatible conditional derivation
   for (const reverse of [false,true]) {
     const {put,endorse,prove,consolidate} = setup(t)
     const root = put({...A,confidence:0.8})
-    const rule = put({...B,when:A,confidence:0.9})
+    const rule = put({...B,antecedent:A,confidence:0.9})
     const direct = put({...B,confidence:0.99})
     const include = reverse ? [root,direct,rule] : [root,rule,direct]
     include.forEach((id,i)=>endorse(id,{time:i+1}))
