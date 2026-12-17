@@ -357,7 +357,7 @@ private def admissible (f : Formula) : Bool :=
 -- are anchored by the witness and the previously checked supporting paths.
 -- Do not import new variables by traversing the whole connected component.
 private def optimizeSide {Γ} (ps : List Proposition) (rows : Rows) (paths : Known Γ)
-    (goal : Formula) (side : Side) : Side := Id.run do
+    (goal : Formula) (side : Side) : StateM Distribution.Budget Side := do
   if side.zero || side.inferenceSteps == 0 || !side.blockers.isEmpty ||
       !Distribution.event goal then return side
   let mut ids := side.steps ++ side.supplemental
@@ -389,32 +389,32 @@ private def optimizeSide {Γ} (ps : List Proposition) (rows : Rows) (paths : Kno
     | _ => pure ()
     for p in Distribution.atoms row.formula do
       if (Qualification.split? p).isSome then return side
-      if !vars.contains p then
+      if vars.size ≤ Distribution.maxAtoms && !vars.contains p then
         vars := vars.push p
-        if vars.size > Distribution.maxAtoms then
-          return if joint then {side with distribution := some .budget} else side
-  unless joint && target.all vars.contains do return side
+  unless joint do return side
+  if vars.size > Distribution.maxAtoms then return {side with distribution := some .budget}
+  unless target.all vars.contains do return side
   let mut constraints := []
-  let mut sources := []
   -- Include the other constraints on these same atoms, even those not
   -- required for the shortest proof. In particular include zero branches.
   for i in [:rows.size] do
     let some row := rows[i]? | continue
     if row.origin.isSome || !admissible row.formula then continue
     if !(Distribution.atoms row.formula).all vars.contains then continue
-    constraints := (row.formula,row.bounds) :: constraints
-    sources := i :: sources
-    if !Distribution.fits vars.size constraints.length then
-      return {side with distribution := some .budget}
-  let result := Distribution.optimize vars constraints.reverse goal
-  let tagged := {side with distribution := some result}
-  match result with
+    constraints := (i,row.formula,row.bounds) :: constraints
+  let selected := constraints.reverse
+  let report ← Distribution.optimizeSelected vars selected goal
+  let tagged := {side with distribution := some report.result}
+  match report.result with
   | .budget => return tagged
-  | .infeasible => return tagged.constrain sources.reverse none
+  | .infeasible =>
+    -- Keep the structural witness, but do not flag unrelated branches
+    -- for repair when just one component rules out a joint distribution.
+    return {tagged.constrain report.blockers none with blockers := report.blockers}
   | .optimal lo hi =>
     let some l := enclose lo false | return {side with distribution := some .budget}
     let some h := enclose hi true | return {side with distribution := some .budget}
-    return tagged.constrain sources.reverse (side.bounds.meet ⟨l,h⟩)
+    return tagged.constrain (selected.map Prod.fst) (side.bounds.meet ⟨l,h⟩)
 
 /-- Imported estimates stay intervals. The proof search still sees a single
     premise and cannot turn its internal evidence into new independent facts. -/
@@ -424,11 +424,13 @@ private def assessExpanded (premises : List Proposition) (goal : Proposition)
   let opposite := logical goal.flip
   let some paths := search (rows.map (·.formula)) [target, opposite]
     | return { positive := none, negative := none, incomplete := true }
-  let result := fun {p} (proof : Evidence _ p) =>
-    (choosePath premises rows.toArray paths proof).map fun side =>
-      optimizeSide premises rows.toArray paths p (refine premises rows.toArray paths p side)
-  let positive := (paths.get? target).bind result
-  let negative := (paths.get? opposite).bind result
+  let indexed := rows.toArray
+  let result := fun p => show StateM Distribution.Budget (Option Side) from do
+    let some proof := paths.get? p | return none
+    let some side := choosePath premises indexed paths proof | return none
+    return some (← optimizeSide premises indexed paths p (refine premises indexed paths p side))
+  let (positive, budget) := (result target).run {}
+  let negative := (result opposite).run' budget
   if (paths.contains target && positive.isNone) || (paths.contains opposite && negative.isNone) then
     return { positive := none, negative := none, incomplete := true }
   -- Keep the proof in the requested direction. Its complementary report

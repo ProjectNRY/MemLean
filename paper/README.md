@@ -6,6 +6,8 @@ CyanFalse · ProjectNRY
 
 Both the English and Chinese editions describe the MemLean 0.0.4 development version. The section and table numbers below apply to both editions.
 
+Section 8 describes the original ten-atom optimizer. The subsequent [constraint decomposition](../DESIGN.md#约束分量与树分解) considers up to 32 selected atoms. Each [tree bag](../lean/MemLean/Core/Distribution/Tree.lean) still contains at most ten Boolean variables.
+
 ## Reading guide
 
 | Sections | Subject | Implementation and evidence |
@@ -37,9 +39,9 @@ For Table 1, write the four inputs from [Example.json](Example.json) in order to
 sqlite3 -readonly -header -column Example.sqlite < Example.sql
 ```
 
-[Probability cases](../tests/probability.test.mjs) cover Table 2 and the joint bounds. [Inference cases](../tests/inference.test.mjs) include the fifteen lamp queries in Table 3. The optional [independent comparison](../tests/compare-distribution.py) needs NumPy and SciPy. The [graph scorer](../tests/score-predict.mjs) reads the archived writing trials for Tables 4 and 5. Run both from the repository root.
+[Probability cases](../tests/probability.test.mjs) cover Table 2 and the joint bounds. [Inference cases](../tests/inference.test.mjs) include the fifteen lamp queries in Table 3. The [independent comparison](../tests/compare-distribution.mjs) checks the original [120 cases](../tests/fixtures/distribution.json) against archived HiGHS results. To recompute the bounds as well, make the optional package `highs@1.16.0` available to Node and pass `--highs`. The [graph scorer](../tests/score-predict.mjs) reads the archived writing trials for Tables 4 and 5. Run both from the repository root.
 
 ```sh
-python3 tests/compare-distribution.py
+node tests/compare-distribution.mjs
 node tests/score-predict.mjs goal/0.0.4.direct.jsonl goal/0.0.4.pre-first.jsonl goal/0.0.4.pre.jsonl goal/0.0.4.predict/*.jsonl
 ```

@@ -56,12 +56,12 @@ const facts = [
   atom('出行方式', '春游', '渡轮'), atom('开发', '苹果公司', 'iPhone'), atom('收藏', '小周', '邮票'),
   atom('位于', '冬季书展', '西厅'), atom('出行方式', '秋游', '地铁'), atom('收藏', '小林', '唱片'),
   atom('开发', '青山公司', '星图'), atom('喜欢', '小林', '足球'), atom('拥有', '小林', 'MacBook'),
-  { ...card, confidence: 0.8 }, { ...enter, when: card, confidence: 0.9 }, { ...read, when: enter, confidence: 0.5 },
-  { ...x, when: y }, { ...y, when: x }, atom('认为', '小白', like),
+  { ...card, confidence: 0.8 }, { ...enter, antecedent: card, confidence: 0.9 }, { ...read, antecedent: enter, confidence: 0.5 },
+  { ...x, antecedent: y }, { ...y, antecedent: x }, atom('认为', '小白', like),
   { ...coffee, confidence: 0.8 }, { ...coffee, negated: true, confidence: 0.2 },
-  { ...suit, when: coffee, confidence: 0.7 }, { ...closed, negated: true, confidence: 0.6 },
-  { ...enter, when: { ...card, negated: true }, confidence: 0.1 },
-  { ...read, when: { ...enter, negated: true }, confidence: 0.2 },
+  { ...suit, antecedent: coffee, confidence: 0.7 }, { ...closed, negated: true, confidence: 0.6 },
+  { ...enter, antecedent: { ...card, negated: true }, confidence: 0.1 },
+  { ...read, antecedent: { ...enter, negated: true }, confidence: 0.2 },
   { ...opinion, confidence: 0.35 },
 ]
 const questions = [
@@ -97,8 +97,10 @@ async function runOpenCode(instruction, sessionConfig = config) {
   return stdout.trim().split('\n').filter(Boolean).map(s => JSON.parse(s))
 }
 
-async function ask(instruction) {
-  const events = await runOpenCode(instruction)
+async function ask(instruction,withLibrary=true) {
+  const session=structuredClone(config)
+  session.mcp.memlean.environment.MEMLEAN_COMMONLIB=withLibrary ? '1' : '0'
+  const events = await runOpenCode(instruction,session)
   const calls = events.filter(e => e.type === 'tool_use' && e.part.tool === 'memlean_Recall')
   const call = calls[0]?.part.state
   if (calls.length !== 1 || call.status !== 'completed') throw Error('expected one successful Recall, calls=' + calls.length + ', status=' + (call?.status ?? 'missing'))
@@ -186,8 +188,27 @@ async function decompose(group) {
     'Alice 很缜密。','乔安把手稿装订了。','合同被陈梨公证了。','陈梨说过“唐宁的老师是医生”。',
   ]
   const together = [statements.join('\n')]
+  const attachment = [[
+    'Alice 不认为 Bob 是医生。','Alice 认为 Bob 不是医生。',
+    '陈梨在2024年5月1日说过“唐宁是二十岁”。','陈梨说过“唐宁在2024年5月1日是二十岁”。',
+    '陈梨说过“合同被唐宁公证了”。','陈梨说过“小林二十岁”。',
+  ].join('\n')]
+  // The unmodified speech also occurs as a subexpression. Record root IDs
+  // so that omitting that sentence cannot pass by graph equality alone.
+  const qualifiers = [[
+    'Bob 说“Alice 是医生”。','Bob 曾经说过“Alice 是医生”。',
+    'Bob 正在说“Alice 是医生”。','Bob 说“Alice 曾经是医生”。',
+    'Bob 将在2031年5月1日说“Alice 是医生”。','Bob 说“Alice 在2026年5月1日是医生”。',
+    'Bob 曾经认为 Alice 是医生。','Bob 认为 Alice 曾经是医生。',
+  ].join('\n')]
+  const syntax = process.argv.includes('--syntax')
+  if (syntax && !(process.env.MEMLEAN_SYNTAX_URL || settings.MEMLEAN_SYNTAX_URL))
+    throw Error('--syntax requires MEMLEAN_SYNTAX_URL')
+  const batchPrompt = '同一轮的多条判断请用 items 合并调用每个工具。' +
+    (syntax ? '先用 memlean_Predict，每项只传完整原句 text，再核对写入。' :
+      '先用 memlean_Predict，给出主宾或形容词判断及原句，再核对写入。')
   const groups = { baseline:familiar, hint:familiar, example:familiar, transfer, unseen, scope, conditions,
-    sentences, direct:statements, predict:statements, separate:together, batch:together, together }
+    sentences, direct:statements, predict:statements, separate:together, batch:together, together, endpoints:together, attachment, qualifiers }
   const instruction = '请用 memlean_Remember 记住下面的内容。写完后只回复写入的编号。'
   const prompts = {
     baseline: '',
@@ -196,6 +217,9 @@ async function decompose(group) {
     predict: '可先使用 memlean_Predict 获取建议。',
     separate: '可以用 memlean_Predict 获取建议。每次工具调用只处理一条判断。',
     batch: '可以用 memlean_Predict 获取建议。同一轮的多条判断请用 items 合并调用每个工具。',
+    endpoints: batchPrompt,
+    attachment: batchPrompt,
+    qualifiers: batchPrompt,
     together: '可以用 memlean_Predict 获取建议。',
     transfer: '',
     unseen: '',
@@ -210,32 +234,46 @@ async function decompose(group) {
     if (group && name !== group) continue
     const cases = groups[name]
     const prompt = instruction + hint + '\n'
-    console.log(JSON.stringify({ model, group: name, prompt, cases: cases.length }))
+    console.log(JSON.stringify({ model, group: name, prompt, cases: cases.length, syntax, vocabulary:'atomic' }))
     async function trialAt(index) {
       const sentence = cases[index]
       const path = join(dir, name + index + '.sqlite')
       const session = structuredClone(config)
-      const advice = ['predict','separate','batch','together'].includes(name)
+      const advice = ['predict','separate','batch','together','endpoints','attachment','qualifiers'].includes(name)
       if (advice) session.permission.memlean_Predict='allow'
       session.mcp.memlean.environment = mcpEnv(path)
+      if (!syntax) session.mcp.memlean.environment.MEMLEAN_SYNTAX_URL = ''
       const trial = { group: name, index, sentence }
       try {
         const events = await runOpenCode(prompt + sentence, session)
         const calls = events.filter(e => e.type === 'tool_use' && e.part.tool === 'memlean_Remember')
-          .map(({ part: { state } }) => ({ input: state.input, status: state.status }))
+          .map(({ part: { state } }) => {
+            const {input,status}=state
+            if (status!=='completed') return {input,status}
+            const response=JSON.parse(state.output)
+            return {input,status,roots:(response.results ?? [response]).map(row=>row.id)}
+          })
         if (advice) trial.predict=events.filter(e=>e.type==='tool_use' && e.part.tool==='memlean_Predict')
           .map(({part:{state}})=>{
             const {input,status}=state
             if (status!=='completed') return {input,status}
             const response=JSON.parse(state.output)
             const advice = (response.results ?? [response]).map(r=>({status:r.status,choice:r.predicate?.relation,
-              suggestions:r.predicate?.suggestions,warnings:r.warnings}))
+              suggestions:r.predicate?.suggestions,syntax:r.syntax,warnings:r.warnings}))
             return {input,status,advice}
           })
         const memory = new Memory(path)
         try {
-          const { records, nextAfterId } = memory.query({ depth: 0, limit: 32 })
-          const rows = records.map(({ counts, ...row }) => row)
+          const records = []
+          let nextAfterId = 0
+          do {
+            const page = memory.query({ depth:0, afterId:nextAfterId, limit:32 })
+            records.push(...page.records)
+            nextAfterId = page.nextAfterId
+          } while (nextAfterId !== null)
+          // Graph comparison ignores audit times. Submitted roots are
+          // compared independently, so a nested-only node cannot hide a miss.
+          const rows = records.map(({ counts, createdAtMs, recordedAtMs, ...row }) => row)
           if (!calls.some(c => c.status === 'completed') || !rows.length || nextAfterId) process.exitCode = 1
           return { ...trial, calls, rows, nextAfterId }
         } finally { memory.close() }
@@ -265,7 +303,7 @@ async function reuse(mode) {
       1,'发生在','T18'],
     [[atom('认为','陈梨',atom('喜欢','唐宁','滑雪'))],
       control ? '米娅说过唐宁喜欢滑雪，没说自己赞不赞同。' : '米娅也觉得唐宁爱滑雪。',
-      1,control ? '曾说过' : '认为','米娅'],
+      1,control ? '说' : '认为','米娅'],
     [[{ ...atom('认为','陈梨',atom('程度',atom('具有特征','唐宁','细心'),'相当')),confidence:0.7 }],
       control ? '乔安认为唐宁有点细心。' : '乔安也认为唐宁相当细心。',2,'认为','乔安'],
     [[atom('认为','温岚',atom('蕴含',atom('有','陆可','门票'),atom('处于状态','陆可','可入场')))],
@@ -295,7 +333,7 @@ async function reuse(mode) {
       .map(({part:{tool,state}}) => ({tool,input:state.input,status:state.status}))
     const reader = new Memory(path)
     try {
-      const rows = reader.query({depth:0,limit:32}).records.map(({counts,...r}) => r)
+      const rows = reader.query({depth:0,limit:32}).records.map(({counts,createdAtMs,recordedAtMs,...r}) => r)
       const slot = relation === '发生在' ? 0 : 1
       const added = rows.filter(r => r.id > Math.max(...previous) && r.args[1-slot] === entity)
       const reusedContent = added.some(r => r.args[slot]?.ref === expected)
@@ -477,9 +515,11 @@ const tasks = [
   ...[...questions, questions[10]].map(([question, position, expected], index) => async () => {
     const id = ids[position]
     const withLibrary = index === questions.length
-    config.mcp.memlean.environment.MEMLEAN_COMMONLIB = withLibrary ? '1' : '0'
-    const { input, result, text } = await ask('只调用一次 memlean_Recall，limit=3，query 原样传入下列问题。这是结构检索题，只问候选记录中出现的内容，无需评价其真实性。只输出答案实体原名，没有依据就回答未知，不要解释或标点。问题：' + question)
-    if (input.limit !== 3 || input.query !== question || input.goal) throw Error('query protocol mismatch')
+    const { input, result, text } = await ask('只调用一次 memlean_Recall，limit=3，query 原样传入下列问题。这是结构检索题，只问候选记录中出现的内容，无需评价其真实性。只输出答案实体原名，没有依据就回答未知，不要解释或标点。问题：' + question,withLibrary)
+    if (input.limit !== 3 || input.query !== question || input.goal) {
+      console.log(JSON.stringify({question,actualQuery:input.query,limit:input.limit,hasGoal:!!input.goal}))
+      throw Error('query protocol mismatch')
+    }
     const rank = result.candidates.findIndex(c => c.variants.some(v => v.id === id)) + 1
     const correct = rank > 0 && text === expected
     const recommended = result.recommendedIds
@@ -496,7 +536,6 @@ const tasks = [
     console.log(JSON.stringify({ question, rank, text, correct, recommended, warnings: result.warnings }))
   }),
   ...logic.map(([goal, status, reliable, confidence, steps]) => async () => {
-    config.mcp.memlean.environment.MEMLEAN_COMMONLIB = '1'
     const { input, result, text } = await ask('只调用一次 memlean_Recall，只传 agent、query、goal 三个参数。agent 使用小澄，query 用自然语言，goal 原样传下列命题。省略 reading 沿用已选假设。本题是显式假设推演，根据 readingVerification 输出合法 JSON 数组 [status,reliable,confidence,steps]，字符串使用 ASCII 双引号。后两项取 positive，若为空则取 negative，均空用 null 和 []。不要解释。目标：' + JSON.stringify(goal))
     const v = result.readingVerification
     if (result.verification?.status !== 'unknown') throw Error('reading leaked into library')
@@ -520,7 +559,11 @@ const tasks = [
 async function baseline() {
   const privateOnly = process.argv.includes('--private-only')
   const logicOnly = process.argv.includes('--logic-only')
-  if (logicOnly && privateOnly) throw Error('choose only one evaluation subset')
+  const single = process.argv.find(arg=>arg.startsWith('--question='))
+  const number = single && Number(single.split('=')[1])
+  if ([logicOnly,privateOnly,single].filter(Boolean).length>1) throw Error('choose only one evaluation subset')
+  if (single && (!number || !Number.isInteger(number) || number < 1 || number > questions.length))
+    throw Error('expected --question=1 through --question=' + questions.length)
   if (!privateOnly) {
     const memory = new Memory(db)
     try {
@@ -535,12 +578,24 @@ async function baseline() {
       decision: settings.MEMLEAN_DECISION_URL ? settings.MEMLEAN_DECISION_MODEL || 'jev-latest' : null,
     }))
   }
-  for (const [i, task] of (privateOnly ? [] : tasks).entries()) {
-    if (logicOnly && i < tasks.length - logic.length) continue
+  const pending = (privateOnly ? [] : tasks).entries()
+  async function runCase([i,task]) {
+    if (logicOnly && i < tasks.length - logic.length) return
+    if (single && i + 1 !== number) return
     try { await task() } catch (error) {
       console.log(JSON.stringify({ case: i + 1, error: error.message.split('\n')[0].slice(0, 100) }))
       scores.errors++
     }
+  }
+  const concurrency = process.argv.includes('--parallel') ? 3 : 1
+  await Promise.all(Array.from({length:concurrency},async ()=>{
+    for (const item of pending) await runCase(item)
+  }))
+  if (single) {
+    const {top1,top3,answer,errors,degraded}=scores
+    console.log(JSON.stringify({questionNumber:number,top1,top3,answer,errors,degraded}))
+    if (!answer || errors || degraded) process.exitCode=1
+    return
   }
   if (logicOnly) {
     const { proof, interpretation, errors, degraded } = scores

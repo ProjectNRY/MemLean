@@ -10,9 +10,16 @@ export const grant = z.strictObject({
   issuer: z.string().trim().min(1).max(128),
   priority: z.int().positive(), time: z.int().nonnegative(), force: z.boolean().optional(),
 })
+// A host request is evidence about the origin of an opinion. It does not
+// establish that the opinion was admitted or influence the authority order.
+export function describeGrant(row: Record<string, unknown>): Authority & { force?: true } {
+  return { issuer:String(row.issuer), priority:Number(row.priority), time:Number(row.time),
+    ...(row.forced === 1 && { force:true }) }
+}
+
 type Row = {
   opinion: number; topic: string; state: 'active' | 'pending' | 'spilled' | 'superseded'
-  reason: string | null; grants: Authority[]
+  reason: string | null; grants: ReturnType<typeof describeGrant>[]
 }
 type Read = (id: number) => Entry | undefined
 type Repair = { opinion: number; side: 'sql' | 'lean' }
@@ -53,14 +60,19 @@ export function activeIds(graph: Graph, reviewer: string) {
     WHERE reviewer=? AND state='active' ORDER BY opinion`).all(reviewer).map(row => Number(row.opinion))
 }
 
-export function ledger(graph: Graph, reviewer: string) {
+export function ledger(graph: Graph, reviewer: string, only?: number) {
   const rows = new Map<number, Row>()
-  for (const r of graph.db.prepare(`SELECT * FROM endorsements WHERE reviewer=? AND state <> 'superseded'
-    ORDER BY time, rowid`).iterate(reviewer)) {
+  // An exact lookup may inspect a retired opinion. Exclude it from Cognize.
+  const selected = only === undefined
+    ? graph.db.prepare(`SELECT * FROM endorsements WHERE reviewer=? AND state <> 'superseded'
+        ORDER BY time,rowid`).iterate(reviewer)
+    : graph.db.prepare(`SELECT * FROM endorsements WHERE reviewer=? AND opinion=?
+        ORDER BY time,rowid`).iterate(reviewer, only)
+  for (const r of selected) {
     const opinion = Number(r.opinion)
     const row: Row = rows.get(opinion) ?? { opinion, topic: String(r.topic), state: r.state as Row['state'],
       reason: r.reason as string | null, grants: [] }
-    if (r.issuer !== null) row.grants.push({ issuer:String(r.issuer), priority:Number(r.priority), time:Number(r.time) })
+    if (r.issuer !== null) row.grants.push(describeGrant(r))
     rows.set(opinion, row)
   }
   return rows

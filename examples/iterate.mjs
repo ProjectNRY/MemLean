@@ -16,7 +16,13 @@ const reviewer = '小澄'
 const agent = reviewer
 const card = { relation:'持有', args:['Alice','白卡'] }
 const enter = { relation:'可进入', args:['Alice','北馆'] }
-const statement = { ...card, source:{ who:'小林', event:'S0', when:'T0', what:'msg42#3', how:'口述', confidence:0.9 } }
+function interview(day) {
+  const segment = 'FT-' + (42 + day) + '第3段'
+  const when = new Date(Date.UTC(2026, 11, 1 + day)).toISOString().slice(0,10)
+  return { ...card, source:{ who:'小林', event:'小林说明白卡_(北馆访谈' + segment + ')',
+    when, what:'北馆访谈原文_(' + segment + ')', how:'口述', confidence:0.9 } }
+}
+const statement = interview(0)
 const recall = goal => m.recall({ query:'Alice', agent, goal })
 const grant = (opinion, time, force=false) => m.authorize({ reviewer, opinion, issuer:'管理员甲', priority:2, time, force })
 const organize = input => m.cognize({ reviewer, ...input })
@@ -34,11 +40,12 @@ try {
   console.log('发言', { id, speech, occurrence, via, source:preview.sources.reports[0],
     current:preview.verification.status, hypothetical:preview.readingVerification.positive.confidence })
   assert.equal(organize({include:[via]}).active,1)
-  const yes = m.remember({ ...enter, agent, when:card, confidence:0.9 }).id
-  const no = m.remember({ ...enter, agent, when:{...card, negated:true}, confidence:0.1 }).id
+  const yes = m.remember({ ...enter, agent, antecedent:card, confidence:0.9 }).id
+  const no = m.remember({ ...enter, agent, antecedent:{...card, negated:true}, confidence:0.1 }).id
   const include = [via,yes,no]
   include.forEach((id,i) => grant(id,i+1))
-  const task = organize({include}).tasks.find(t => t.kind === 'belief')
+  const task = organize({include}).tasks.find(t => t.kind === 'belief' && t.goal.relation === enter.relation)
+  assert.ok(task, '应当能从白卡及条件规则推出可进入北馆')
   const { library } = organize({adopt:[task.key]})
   const first = (await recall(enter)).verification.positive
   console.log('收纳', first)
@@ -52,8 +59,7 @@ try {
   }
   const after = measure(library.path)
   assert.deepEqual(after,before)
-  for (let i=1;i<=100;i++) m.remember({...statement,source:{ ...statement.source,
-    event:'S'+i, when:'T'+i, what:'msg'+(42+i)+'#3' }})
+  for (let i=1;i<=100;i++) m.remember(interview(i))
   const extra = measure(library.path)
   console.table({initial:before, repeated100:after, distinct100:extra})
   // Four report links and two reusable category records per new event and original.

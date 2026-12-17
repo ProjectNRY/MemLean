@@ -7,7 +7,7 @@ namespace MemLean.Core.BaseLib
 /-- The foundational vocabulary is available without selecting common beliefs. -/
 def library : Library where
   owner := ⟨"BaseLib"⟩
-  declaredEntities := [Event.category, Original.category]
+  declaredEntities := [Event.category, Original.category] ++ Temporal.values
   declaredRelations := vocabulary.map fun row => ⟨row.name⟩
 
 /-- One directed membership can expand a category query. It is neither an

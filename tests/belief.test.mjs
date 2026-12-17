@@ -123,16 +123,16 @@ test('MCP checks scoped inputs beyond rank, detects cycles and reopens invalidat
     return id
   }
   const recall = goal => call('Recall', { agent, reading, query: '不相干的关键词', goal, hops: 1, limit: 1 })
-  const bc = await record({ ...C, when: B, confidence: 0.5 })
-  const ab = await record({ ...B, when: A, confidence: 0.9 })
-  const ca = await record({ ...A, when: C, confidence: 1 })
+  const bc = await record({ ...C, antecedent: B, confidence: 0.5 })
+  const ab = await record({ ...B, antecedent: A, confidence: 0.9 })
+  const ca = await record({ ...A, antecedent: C, confidence: 1 })
   assert.equal((await recall(C)).verification.status, 'unknown')
   const rule = (await call('Query', { id: ab, depth: 0 })).records[0].args[1].ref
   const row = (await call('Query', { id: rule })).records[0]
   assert.deepEqual(row.args, [A, B].map(v => ({ ...v, confidence:1 })))
   assert.equal(row.relation, '蕴含')
   assert.equal(row.confidence, 0.9)
-  const nested = await call('Remember', { ...A, when: { ref: rule } })
+  const nested = await call('Remember', { ...A, antecedent: { ref: rule } })
   assert.equal((await call('Check', { premises:[nested.id], goal:A })).status,'unknown')
   const a = await record({ ...A, confidence: 0.8 })
   const hypothetical = await recall(C)
@@ -174,7 +174,7 @@ test('MCP keeps negative conclusions and fails closed on oversized evidence', as
   const agent = 'A', reading = []
   const add = async p => reading.push((await call('Remember', { ...p, agent })).id)
   await add(A)
-  await add({ ...B, when: A, negated: true })
+  await add({ ...B, antecedent: A, negated: true })
   const rule = (await call('Query', { id: reading[1] })).records[0].args[1]
   assert.equal(rule.args[1].negated, true)
   const recall = () => call('Recall', { agent, reading, query: '持有', goal: B })
@@ -187,7 +187,7 @@ test('MCP keeps negative conclusions and fails closed on oversized evidence', as
   // A few shared graphs fit in SQLite but exceed the wire budget when expanded.
   let ref = (await call('Remember', A)).id
   for (let i = 0; i < 7; i++) ref = (await call('Remember', { relation:'组合',args:[{ref},{ref}] })).id
-  for (let i = 0; i < 9; i++) await add({ ...B, when:{relation:'涉及', args:[{ref},'记录'+i]} })
+  for (let i = 0; i < 9; i++) await add({ ...B, antecedent:{relation:'涉及', args:[{ref},'记录'+i]} })
   assert.deepEqual((await recall()).readingVerification, { status:'incomplete', reason:'request_limit', reliable:false })
 })
 
@@ -264,7 +264,7 @@ test('MCP searches relation names separately and never promotes a vector hit to 
   const fallback = await search('发言')
   assert.deepEqual(fallback.warnings,['embedding_unavailable'])
   assert.equal(fallback.relations[0].match,'lexical')
-  assert.equal(fallback.relations[0].relation,'曾说过')
+  assert.equal(fallback.relations[0].relation,'说')
 })
 
 test('Lean computes marginals only when conditional branches determine them', () => {
@@ -332,8 +332,8 @@ def ${module}.library : Library where
   let m = new Memory(path)
   try {
     const agent = 'A'
-    const yes = m.remember({ agent, ...B, when: A, confidence: 0.9 }).id
-    const no = m.remember({ agent, ...B, when: { ...A, negated: true }, confidence: 0.1 }).id
+    const yes = m.remember({ agent, ...B, antecedent: A, confidence: 0.9 }).id
+    const no = m.remember({ agent, ...B, antecedent: { ...A, negated: true }, confidence: 0.1 }).id
     for (const opinion of [yes, no]) m.authorize({ reviewer: agent, opinion, issuer:'fixture', priority: 1, time: 1 })
     const task = m.cognize({ reviewer: agent, include: [yes, no] }).tasks.find(t => t.kind === 'belief')
     const ref = { reviewer: 'A', key: task.key }
@@ -345,7 +345,7 @@ def ${module}.library : Library where
     m = new Memory(path)
     assert.equal((await m.recall({ query: '小林可进入北馆吗', agent: 'A' })).personal[0].key, ref.key)
     assert.equal((await m.recall({ query: '小林可进入北馆吗', agent: 'B' })).personal, undefined)
-    const { id } = m.remember({ agent, ...C, when: B, confidence: 0.5 })
+    const { id } = m.remember({ agent, ...C, antecedent: B, confidence: 0.5 })
     const checkSaved = () => m.check({ premises: [ref, ref, id], goal: C, belief: true })
     assert.deepEqual(checkSaved().positive.steps, ['lib:' + module + ':card', yes, id])
     assert.deepEqual(checkSaved().positive.supplemental, [no])

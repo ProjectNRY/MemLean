@@ -85,6 +85,44 @@ theorem joint_sound (p q : Bounds) (both left right neither : Rat)
   simp only [joint, lower]
   split <;> grind
 
+/-- With no cross constraint, every mass in the Fréchet interval has a
+    witnessing four-cell table. Pick each marginal as small as possible
+    while still covering the proposed intersection. -/
+theorem joint_attainable (p q : Bounds) (t : Rat)
+    (hp : p.lo.val ≤ p.hi.val) (hq : q.lo.val ≤ q.hi.val)
+    (h : (joint p q).lo.val ≤ t ∧ t ≤ (joint p q).hi.val) :
+    ∃ left right neither : Rat,
+      0 ≤ t ∧ 0 ≤ left ∧ 0 ≤ right ∧ 0 ≤ neither ∧
+      t + left + right + neither = 1 ∧
+      (p.lo.val ≤ t + left ∧ t + left ≤ p.hi.val) ∧
+      (q.lo.val ≤ t + right ∧ t + right ≤ q.hi.val) := by
+  let x := max p.lo.val t
+  let y := max q.lo.val t
+  refine ⟨x - t, y - t, 1 + t - x - y, ?_⟩
+  have := p.hi.property
+  have := q.hi.property
+  simp only [joint, lower] at h
+  unfold x y
+  split at h <;> grind
+
+/-- The complementary table realizes every claimed union mass. -/
+theorem either_attainable (p q : Bounds) (t : Rat)
+    (hp : p.lo.val ≤ p.hi.val) (hq : q.lo.val ≤ q.hi.val)
+    (h : (either p q).lo.val ≤ t ∧ t ≤ (either p q).hi.val) :
+    ∃ both left right : Rat,
+      0 ≤ both ∧ 0 ≤ left ∧ 0 ≤ right ∧ 0 ≤ 1 - t ∧
+      both + left + right = t ∧
+      (p.lo.val ≤ both + left ∧ both + left ≤ p.hi.val) ∧
+      (q.lo.val ≤ both + right ∧ both + right ≤ q.hi.val) := by
+  simp only [either, Bounds.flip, complement] at h
+  obtain ⟨right, left, both, ht⟩ := joint_attainable p.flip q.flip (1 - t)
+    (by simp only [Bounds.flip, complement]; grind)
+    (by simp only [Bounds.flip, complement]; grind)
+    (by simp only [Bounds.flip, complement]; grind)
+  refine ⟨both, left, right, ?_⟩
+  simp only [Bounds.flip, complement] at ht
+  grind
+
 /-- Intersect constraints on the same marginal. None witnesses disjoint bounds. -/
 def Bounds.meet (p q : Bounds) : Option Bounds :=
   let lo := max p.lo q.lo

@@ -1,0 +1,3 @@
+{"model":"bmb/deepseek-v4.1-flash","inputs":31,"ids":[1,2,3,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,22,25,28,32,34,37,39,41,44,46,49,52,54],"embedding":"text-embedding-3-small","decision":"jev-latest"}
+{"question":"入秋那趟郊游用的哪种交通工具？","rank":1,"text":"地铁","correct":true,"recommended":[16]}
+{"questionNumber":12,"top1":1,"top3":1,"answer":1,"errors":0,"degraded":0}

@@ -72,7 +72,7 @@ test('Check, quantified Check and scoped Recall share the Lean boundary', async 
   const agent = 'Nyirusu'
   const state = i => ({ relation:'状态', args:['序列', String(i)] })
   const ids = Array.from({ length:258 }, (_, i) => m.remember({
-    agent, ...state(i), ...(i && {when:state(i-1)}),
+    agent, ...state(i), ...(i && {antecedent:state(i-1)}),
   }).id)
   const checked = m.check({ agent, premises:ids, goal:state(256) })
   assert.deepEqual(checked.positive.steps, ids.slice(0, 257))
@@ -108,7 +108,7 @@ test('an assumption opposed by CommonLib cannot supply a reliable consequence', 
   const impossible = { relation:'等于', args:['1+1','3'] }
   const conclusion = { relation:'状态', args:['甲灯','亮'] }
   const assumption = m.remember({ agent, ...impossible }).id
-  const rule = m.remember({ agent, ...conclusion, when:impossible }).id
+  const rule = m.remember({ agent, ...conclusion, antecedent:impossible }).id
   const reading = [assumption, rule]
   const ask = goal => m.recall({ agent, reading, goal, query:'算术假设', limit:1 })
   assert.equal(m.check({ agent, premises:reading, goal:conclusion }).reliable, true)
@@ -143,6 +143,65 @@ test('an incomplete instance remains visible when the domain spans native batche
 })
 
 const at = (p, t, confidence = 1) => apply(relation('限定'), [p, t], confidence)
+test('time follows a general rule without identifying two temporal witnesses or changing the reference', () => {
+  const [a,b,c]=atoms
+  const when=(p,t)=>apply(relation('时间'),[p,t])
+  const past=entity('曾经')
+  const anchor=name=>apply(relation('参照'),[past,entity(name)])
+  const before=anchor('明天的听证会')
+  const after=anchor('下月的复核')
+  const rule=implies(a,b,0.8)
+  for (const t of [past,before]) {
+    for (const input of [[when(a,t),rule],[a,when(rule,t)]]) {
+      const answer=assess(input,when(b,t))
+      assert.deepEqual(answer.positive.steps,[0,1])
+      assert.equal(answer.positive.confidence,0.8)
+      assert.equal(check(input,when(b,t)).status,'supported')
+      assert.equal(assess(input,b).status,'unknown')
+      assert.equal(assess(input,when(b,after)).status,'unknown')
+      assert.equal(assess(input,at(b,t)).status,'unknown')
+    }
+    assert.equal(assess([when(a,t),when(rule,t)],when(b,t)).status,'unknown')
+    assert.equal(assess([a,rule],when(b,t)).status,'unknown')
+    assert.equal(assess([at(a,t),rule],when(b,t)).status,'unknown')
+    assert.equal(assess([when(a,t),rule,implies(b,c)],when(c,t)).status,'supported')
+    assert.equal(assess([not(when(a,t)),rule],when(b,t)).status,'unknown')
+  }
+  for (const r of ['方式','进程','地点','程度','原因']) {
+    const wrap=p=>apply(relation(r),[p,entity('同一取值')])
+    assert.equal(assess([wrap(a),rule],wrap(b)).status,'unknown')
+    assert.equal(assess([wrap(a),rule],b).status,'unknown')
+  }
+})
+
+test('an opinion about a timed state can be compiled without promoting a timed opinion',async t=>{
+  const m=new Memory(':memory:')
+  t.after(()=>m.close())
+  const reviewer='Nyirusu'
+  const p=(relation,...args)=>({relation,args})
+  const doctor=p('职业','Alice','医生')
+  const employed=p('状态','Alice','在职')
+  const dated=body=>p('时间',body,p('参照','曾经','听证会_(关于Alice任职的证词)'))
+  const before=m.remember(dated(p('认为',reviewer,doctor))).id
+  assert.equal(m.check({agent:reviewer,premises:[before],goal:doctor}).status,'unknown')
+  assert.throws(()=>m.cognize({reviewer,include:[before]}),/前提/)
+  const include=[dated(doctor),p('蕴含',doctor,employed)].map(value=>m.remember({...value,agent:reviewer}).id)
+  const goal=dated(employed)
+  m.remember(goal)
+  const review=m.cognize({reviewer,include,limit:8})
+  const task=review.tasks.find(t=>t.kind==='belief' && t.goal.relation==='时间')
+  assert.ok(task)
+  const result=m.cognize({reviewer,adopt:[task.key]})
+  assert.equal(result.adopted,1)
+  const ask=async goal=>(await m.recall({query:'Alice',agent:reviewer,goal})).verification
+  const compiled=await ask(goal)
+  assert.deepEqual(compiled.positive.steps,include)
+  assert.equal(compiled.positive.inferenceSteps,0)
+  assert.equal((await ask(employed)).status,'unknown')
+  assert.equal((await ask(doctor)).status,'unknown')
+  assert.equal((await ask(p('时间',employed,'曾经'))).status,'unknown')
+})
+
 test('a restricted rule or antecedent keeps its qualifier on the result', () => {
   const [a,b,d,e] = atoms
   const restricted = at(implies(a,b,0.8),d)
@@ -157,7 +216,7 @@ test('a restricted rule or antecedent keeps its qualifier on the result', () => 
   assert.equal(assess([at(a,d),implies(a,b)],at(b,d)).status,'supported')
   assert.equal(assess([at(a,d),at(apply(relation('前提'),[b,a]),d)],at(b,d)).status,'supported')
   assert.equal(assess([a,not(restricted)],at(b,d)).status,'unknown')
-  assert.equal(assess([a,apply(relation('曾说过'),[entity('甲'),restricted])],at(b,d)).status,'unknown')
+  assert.equal(assess([a,apply(relation('说'),[entity('甲'),restricted])],at(b,d)).status,'unknown')
   const label = entity('试运行期')
   assert.equal(assess([at(a,label),at(implies(a,b),label)],at(b,label)).status,'supported')
   assert.equal(assess([at(a,label),at(implies(a,b),e)],at(at(b,label),e)).status,'supported')

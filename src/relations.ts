@@ -49,6 +49,8 @@ export function accepts(d: Definition, left: Slot, right: Slot) {
 export function information(d: Predicate) {
   return {
     relation:d.id, source:d.source, args:[d.subject,d.object], aliases:[...d.aliases],
+    ...(d.qualifier && {qualifier:d.qualifier}),
+    ...(d.suggestedValues && {suggestedValues:[...d.suggestedValues]}),
     ...(d.objectCategory && { objectCategory:d.objectCategory }),
     ...(d.gloss && { usage:d.gloss }),
     ...(d.suggestions?.length && { suggestions:structuredClone(d.suggestions) }),

@@ -146,7 +146,11 @@ private def definitionJson (r : Relation) : Json :=
   let d := define name
   let entry := vocabulary? name
   let category := d.objectCategory?.toList.map fun e => ("objectCategory", toJson e.id)
-  Json.mkObj (category ++ [("id", toJson name.id), ("aliases", toJson ((entry.map (·.aliases)).getD [])),
+  let qualifier := d.qualifier?.toList.map fun kind =>
+    ("qualifier", toJson ((reprStr kind).splitOn ".").getLast!)
+  let values := if d.meaning == .time then
+    [("suggestedValues", toJson (Temporal.values.map (·.id)))] else []
+  Json.mkObj (category ++ qualifier ++ values ++ [("id", toJson name.id), ("aliases", toJson ((entry.map (·.aliases)).getD [])),
     ("gloss", toJson ((entry.map (·.gloss)).getD "")),
     ("subject", toJson (d.subject.label)), ("object", toJson (d.object.label)),
     ("meaning", toJson ((reprStr d.meaning).splitOn ".").getLast!)])

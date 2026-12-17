@@ -16,7 +16,12 @@ export type Proposition = {
 }
 
 export type Slot = 'Entity' | 'Proposition' | 'Either'
-export type Definition = { id: string; aliases: readonly string[]; subject: Slot; object: Slot; objectCategory?: string; meaning: string; gloss: string }
+export type Definition = {
+  id: string; aliases: readonly string[]; subject: Slot; object: Slot
+  objectCategory?: string; meaning: string; gloss: string
+  qualifier?: 'scope' | 'time' | 'detail'
+  suggestedValues?: readonly string[]
+}
 const definitions = new Map<string, Readonly<Definition>>()
 let entries: readonly Readonly<Definition>[] | undefined
 
@@ -24,6 +29,7 @@ function cacheDefinition(d: Definition) {
   const known = definitions.get(d.id)
   if (known) return known
   Object.freeze(d.aliases)
+  if (d.suggestedValues) Object.freeze(d.suggestedValues)
   definitions.set(d.id, Object.freeze(d))
   for (const alias of d.aliases) definitions.set(alias, d)
   return d
@@ -197,6 +203,9 @@ function loadCheck(): NativeCheck {
 
 class RequestTooLarge extends RangeError {}
 
+/** Matches parseProposition in the Lean bridge, including quoted content. */
+export const maxPropositionDepth = 64
+
 // The wire format is a tree. Count repeated subexpressions as they are
 // serialized, before they can grow into an unbounded string or native stack.
 function encode(request: object): string {
@@ -207,7 +216,7 @@ function encode(request: object): string {
       if (--remaining < 0) throw new RequestTooLarge('MemLean request exceeds 8192 objects and arrays')
       const depth = (depths.get(this) ?? 0) + 1
       // Each Apply can add an args array. Allow the request, premises and final entity.
-      if (depth > 2 * 64 + 3) throw new RangeError('MemLean request is nested too deeply')
+      if (depth > 2 * maxPropositionDepth + 3) throw new RangeError('MemLean request is nested too deeply')
       depths.set(value, depth)
     }
     return value
