@@ -1,8 +1,19 @@
-# MemLean
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/banner-zh-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/banner-zh-light.svg" />
+    <img src="./docs/assets/banner-zh-light.svg" alt="MemLean — 记忆形式化，命题结构化" width="100%" />
+  </picture>
 
-**记忆形式化，命题结构化**
+  <p>
+    <a href="paper/MemLean_zh.pdf">中文论文</a> ·
+    <a href="paper/MemLean_en.pdf">English paper</a> ·
+    <a href="DESIGN.md">设计文档</a> ·
+    <a href="skills/memlean/SKILL.md">SKILL.md</a>
+  </p>
+</div>
 
-[中文论文](paper/MemLean_zh.pdf) · [English paper](paper/MemLean_en.pdf) · [SKILL.md](skills/memlean/SKILL.md)
+---
 
 ## 构建
 
